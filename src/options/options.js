@@ -8,6 +8,8 @@
 
 import { showReportDialog } from '../content/report-dialog.js';
 import { buildPrebuiltContext } from './prebuilt-context.js';
+import { formatStyledCitation } from '../shared/citation-formatter.js';
+import { PATENT_TYPE } from '../shared/constants.js';
 
 document.addEventListener('DOMContentLoaded', () => {
   // --- Version display ---
@@ -19,24 +21,41 @@ document.addEventListener('DOMContentLoaded', () => {
   // --- Control references ---
   const triggerSelect = document.getElementById('triggerMode');
   const displaySelect = document.getElementById('displayMode');
+  const formatSelect = document.getElementById('citationFormat');
+  const customTemplateInput = document.getElementById('customTemplate');
+  const customTemplateGroup = document.getElementById('customTemplateGroup');
+  const exhibitInput = document.getElementById('exhibitNumber');
+  const exhibitGroup = document.getElementById('exhibitGroup');
+  const citationPreview = document.getElementById('citationPreview');
   const patentNumCheckbox = document.getElementById('includePatentNumber');
+  const claimNumCheckbox = document.getElementById('includeClaimNumber');
+  const autoSaveBasketCheckbox = document.getElementById('autoSaveBasket');
   const debugModeCheckbox = document.getElementById('debugMode');
 
   const triggerSaved = document.getElementById('triggerSaved');
   const displaySaved = document.getElementById('displaySaved');
+  const formatSaved = document.getElementById('formatSaved');
   const patentNumSaved = document.getElementById('patentNumSaved');
+  const claimNumSaved = document.getElementById('claimNumSaved');
+  const basketSaved = document.getElementById('basketSaved');
   const debugModeSaved = document.getElementById('debugModeSaved');
 
   const silentHelp = document.getElementById('silentHelp');
 
   // --- showSaved helper ---
-  // Sets feedback element visible then fades it out after ~1500ms
+  // Sets feedback element visible then fades it out after ~1500ms,
+  // cancelling any previous fade timer on the same indicator.
+  const savedTimers = new WeakMap();
   function showSaved(el) {
     if (!el) return;
+    const prev = savedTimers.get(el);
+    if (prev !== undefined) clearTimeout(prev);
     el.style.opacity = '1';
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       el.style.opacity = '0';
+      savedTimers.delete(el);
     }, 1500);
+    savedTimers.set(el, timer);
   }
 
   // --- Silent mode helper text visibility ---
@@ -46,23 +65,68 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  // --- Load settings (same defaults as popup.js) ---
+  // --- Format UI visibility & live preview ---
+  function updateFormatUI() {
+    const fmt = formatSelect ? formatSelect.value : 'short';
+    if (customTemplateGroup) {
+      customTemplateGroup.style.display = fmt === 'custom' ? 'block' : 'none';
+    }
+    if (exhibitGroup) {
+      exhibitGroup.style.display = (fmt === 'ptab' || fmt === 'custom') ? 'block' : 'none';
+    }
+    if (citationPreview) {
+      citationPreview.textContent = formatStyledCitation({
+        rawCitation: '4:15-22',
+        startEntry: { column: 4, lineNumber: 15, section: 'claims' },
+        endEntry: { column: 4, lineNumber: 22, section: 'claims' },
+        patentId: 'US11427642B2',
+        patentType: PATENT_TYPE.GRANT,
+        inventor: 'Smith',
+        claimNumber: 1,
+        quote: 'a processor configured to execute instructions',
+        options: {
+          citationFormat: fmt,
+          includePatentNumber: Boolean(patentNumCheckbox?.checked),
+          customTemplate: customTemplateInput?.value || '',
+          exhibitNumber: exhibitInput?.value || '',
+          includeClaimNumber: Boolean(claimNumCheckbox?.checked),
+        },
+      });
+    }
+  }
+
+  // --- Load settings (same defaults as content-script.js) ---
   chrome.storage.sync.get({
     triggerMode: 'floating-button',
     displayMode: 'default',
     includePatentNumber: false,
+    citationFormat: 'short',
+    customTemplate: '',
+    exhibitNumber: '',
+    includeClaimNumber: false,
+    autoSaveBasket: false,
     debugMode: false,
   }, (settings) => {
     triggerSelect.value = settings.triggerMode;
     displaySelect.value = settings.displayMode;
+    if (formatSelect) formatSelect.value = settings.citationFormat;
+    if (customTemplateInput) customTemplateInput.value = settings.customTemplate;
+    if (exhibitInput) exhibitInput.value = settings.exhibitNumber;
     if (patentNumCheckbox) {
       patentNumCheckbox.checked = settings.includePatentNumber;
+    }
+    if (claimNumCheckbox) {
+      claimNumCheckbox.checked = settings.includeClaimNumber;
+    }
+    if (autoSaveBasketCheckbox) {
+      autoSaveBasketCheckbox.checked = settings.autoSaveBasket;
     }
     if (debugModeCheckbox) {
       debugModeCheckbox.checked = settings.debugMode;
     }
-    // Set silent help visibility based on loaded setting
+    // Set silent help visibility and live format preview
     updateSilentHelp(settings.triggerMode);
+    updateFormatUI();
   });
 
   // --- Auto-save listeners ---
@@ -79,10 +143,55 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   });
 
+  if (formatSelect) {
+    formatSelect.addEventListener('change', () => {
+      chrome.storage.sync.set({ citationFormat: formatSelect.value }, () => {
+        showSaved(formatSaved);
+      });
+      updateFormatUI();
+    });
+  }
+
+  if (customTemplateInput) {
+    customTemplateInput.addEventListener('input', () => {
+      chrome.storage.sync.set({ customTemplate: customTemplateInput.value }, () => {
+        showSaved(formatSaved);
+      });
+      updateFormatUI();
+    });
+  }
+
+  if (exhibitInput) {
+    exhibitInput.addEventListener('input', () => {
+      chrome.storage.sync.set({ exhibitNumber: exhibitInput.value }, () => {
+        showSaved(formatSaved);
+      });
+      updateFormatUI();
+    });
+  }
+
   if (patentNumCheckbox) {
     patentNumCheckbox.addEventListener('change', () => {
       chrome.storage.sync.set({ includePatentNumber: patentNumCheckbox.checked }, () => {
         showSaved(patentNumSaved);
+      });
+      updateFormatUI();
+    });
+  }
+
+  if (claimNumCheckbox) {
+    claimNumCheckbox.addEventListener('change', () => {
+      chrome.storage.sync.set({ includeClaimNumber: claimNumCheckbox.checked }, () => {
+        showSaved(claimNumSaved);
+      });
+      updateFormatUI();
+    });
+  }
+
+  if (autoSaveBasketCheckbox) {
+    autoSaveBasketCheckbox.addEventListener('change', () => {
+      chrome.storage.sync.set({ autoSaveBasket: autoSaveBasketCheckbox.checked }, () => {
+        showSaved(basketSaved);
       });
     });
   }

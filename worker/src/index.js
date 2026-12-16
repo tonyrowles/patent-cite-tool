@@ -27,10 +27,73 @@
  */
 
 import { CACHE_VERSION, MAX_CACHE_BYTES, CACHE_TTL_SECONDS, validateCachePayload } from '../../src/shared/cache-schema.js';
+import { extractParagraphsFromHtml } from '../../src/shared/paragraph-matcher.js';
+
+const MAX_REPORT_BYTES = 65536;
+const TEXT_ENCODER = new TextEncoder();
+
+/**
+ * Constant-time string equality check using crypto.subtle.timingSafeEqual
+ * (with constant-time XOR fallback) to avoid timing side channels on tokens.
+ */
+function timingSafeEqualString(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const aBytes = TEXT_ENCODER.encode(a);
+  const bBytes = TEXT_ENCODER.encode(b);
+  if (aBytes.byteLength !== bBytes.byteLength) {
+    if (typeof crypto.subtle?.timingSafeEqual === 'function') {
+      crypto.subtle.timingSafeEqual(bBytes, bBytes);
+    }
+    return false;
+  }
+  if (typeof crypto.subtle?.timingSafeEqual === 'function') {
+    return crypto.subtle.timingSafeEqual(aBytes, bBytes);
+  }
+  let diff = 0;
+  for (let i = 0; i < aBytes.length; i++) diff |= aBytes[i] ^ bBytes[i];
+  return diff === 0;
+}
+
+/**
+ * Stream a request body up to maxBytes without trusting Content-Length or
+ * buffering an unbounded payload in memory.
+ *
+ * @param {Request} request
+ * @param {number} maxBytes
+ * @returns {Promise<{ tooLarge: true } | { tooLarge: false, text: string }>}
+ */
+async function readBoundedBody(request, maxBytes) {
+  const reader = request.body?.getReader();
+  if (!reader) return { tooLarge: false, text: '' };
+  const chunks = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel();
+        return { tooLarge: true };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { tooLarge: false, text: new TextDecoder().decode(bytes) };
+}
 
 function isCacheWriter(request, env) {
-  return Boolean(env.CACHE_WRITE_TOKEN && env.CACHE_WRITE_TOKEN !== env.PROXY_TOKEN &&
-    request.headers.get('Authorization') === `Bearer ${env.CACHE_WRITE_TOKEN}`);
+  if (!env.CACHE_WRITE_TOKEN || env.CACHE_WRITE_TOKEN === env.PROXY_TOKEN) return false;
+  const auth = request.headers.get('Authorization') || '';
+  return timingSafeEqualString(auth, `Bearer ${env.CACHE_WRITE_TOKEN}`);
 }
 
 async function cacheSigningKey(secret) {
@@ -88,8 +151,11 @@ async function fetchEgrantPdf(patentNumber, apiKey) {
   const odp_headers = { 'X-API-Key': apiKey };
 
   // Step 1 — Search: patent number -> application number
-  const searchUrl = `${ODP_BASE}/search?q=applicationMetaData.patentNumber:${patentNumber}&offset=0&limit=25&fields=applicationNumberText`;
-  const searchResp = await fetch(searchUrl, { headers: odp_headers });
+  const searchUrl = `${ODP_BASE}/search?q=applicationMetaData.patentNumber:${encodeURIComponent(patentNumber)}&offset=0&limit=25&fields=applicationNumberText`;
+  const searchResp = await fetch(searchUrl, {
+    headers: odp_headers,
+    signal: AbortSignal.timeout(15000),
+  });
 
   if (!searchResp.ok) {
     throw new Error(`ODP search failed: ${searchResp.status} ${searchResp.statusText}`);
@@ -108,8 +174,11 @@ async function fetchEgrantPdf(patentNumber, apiKey) {
   }
 
   // Step 2 — List documents: application number -> EGRANT.PDF download URL
-  const docsUrl = `${ODP_BASE}/${appNumber}/documents?documentCodes=EGRANT.PDF`;
-  const docsResp = await fetch(docsUrl, { headers: odp_headers });
+  const docsUrl = `${ODP_BASE}/${encodeURIComponent(appNumber)}/documents?documentCodes=EGRANT.PDF`;
+  const docsResp = await fetch(docsUrl, {
+    headers: odp_headers,
+    signal: AbortSignal.timeout(15000),
+  });
 
   if (!docsResp.ok) {
     throw new Error(`ODP documents failed: ${docsResp.status} ${docsResp.statusText}`);
@@ -144,7 +213,10 @@ async function fetchEgrantPdf(patentNumber, apiKey) {
   }
 
   // Step 3 — Download: return PDF stream directly
-  const pdfResp = await fetch(downloadOption.downloadUrl, { headers: odp_headers });
+  const pdfResp = await fetch(downloadOption.downloadUrl, {
+    headers: odp_headers,
+    signal: AbortSignal.timeout(30000),
+  });
 
   if (!pdfResp.ok) {
     throw new Error(`ODP PDF download failed: ${pdfResp.status} ${pdfResp.statusText}`);
@@ -249,6 +321,29 @@ function validateReportBody(body) {
 }
 
 /**
+ * Sanitize patentUrl so untrusted clients cannot inject arbitrary phishing links
+ * or Discord markdown into the `[US...](patentUrl)` triage card field.
+ * Only permits https://patents.google.com/patent/... URLs with no whitespace or
+ * markdown delimiters; otherwise falls back to the canonical URL.
+ */
+function sanitizePatentUrl(rawUrl, patentNumber) {
+  const fallback = `https://patents.google.com/patent/US${patentNumber}`;
+  if (typeof rawUrl !== 'string' || !rawUrl || /[\s()[\]<>]/.test(rawUrl)) {
+    return fallback;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'https:' && parsed.hostname === 'patents.google.com' &&
+        parsed.pathname.startsWith('/patent/')) {
+      return parsed.href;
+    }
+  } catch {
+    // Fall through to canonical URL
+  }
+  return fallback;
+}
+
+/**
  * Builds the KV record from an allowlist of fields (PAY-01, D-08).
  * NEVER includes ip, clientIp, or userAgent (PAY-03 hard constraint).
  *
@@ -263,7 +358,7 @@ function buildKvRecord(body, fingerprint, timestamp) {
     timestamp,
     category:          body.category,
     patentNumber:      body.patentNumber,
-    patentUrl:         body.patentUrl || `https://patents.google.com/patent/US${body.patentNumber}`,
+    patentUrl:         sanitizePatentUrl(body.patentUrl, body.patentNumber),
     selectionText:     body.selectionText || null,   // null when user toggled off
     returnedCitation:  body.returnedCitation || null,
     confidenceTier:    body.confidenceTier || null,
@@ -318,7 +413,9 @@ function resolveAuth(request, env) {
   // produce a matchable `Bearer undefined` / `Bearer ` value. Without this guard,
   // a misconfigured Worker (no secret bound) would authenticate any client that
   // sends `Authorization: Bearer undefined`.
-  if (env.PROXY_TOKEN && auth === `Bearer ${env.PROXY_TOKEN}`) return { method: 'bearer' };
+  if (env.PROXY_TOKEN && timingSafeEqualString(auth, `Bearer ${env.PROXY_TOKEN}`)) {
+    return { method: 'bearer' };
+  }
   const origin = matchOrigin(request);
   if (origin) return { method: 'origin', origin };
   return null;
@@ -494,7 +591,7 @@ async function postToDiscord(webhookUrl, record, fingerprint) {
     ? `> ${record.selectionText.slice(0, 200)}${record.selectionText.length > 200 ? '…' : ''}`
     : null;
 
-  const patentUrl = record.patentUrl || `https://patents.google.com/patent/US${record.patentNumber}`;
+  const patentUrl = sanitizePatentUrl(record.patentUrl, record.patentNumber);
 
   const embed = {
     title,
@@ -569,14 +666,15 @@ async function handleReport(request, env, ctx) {
     });
   }
 
-  // 1. Body size check — read as text BEFORE JSON.parse (Pitfall 4: Content-Length unreliable)
-  const raw = await request.text();
-  if (raw.length > 65536) {
+  // 1. Body size check — stream up to MAX_REPORT_BYTES (64 KB) without buffering unbounded input
+  const bodyRead = await readBoundedBody(request, MAX_REPORT_BYTES);
+  if (bodyRead.tooLarge) {
     return new Response('Request body too large (max 64 KB)', {
       status: 413,
       headers: { ...corsHeaders(), 'Content-Type': 'text/plain' },
     });
   }
+  const raw = bodyRead.text;
 
   // 2. IP rate limit check (LIMIT-02)
   const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
@@ -758,6 +856,69 @@ export default {
       }
     }
 
+    // 3b. GET /webapp/paragraphs — Origin-only published-app (US A1/A2/A9, EP, WO) paragraph map
+    if (path === '/webapp/paragraphs') {
+      if (!auth || auth.method !== 'origin') {
+        return new Response('Forbidden', {
+          status: 403,
+          headers: { ...corsHeaders(), 'Content-Type': 'text/plain' },
+        });
+      }
+
+      const { allowed: rlAllowed } = await checkWebappRateLimit(env, clientIp, testMode);
+      if (!rlAllowed) {
+        return new Response('Too Many Requests', {
+          status: 429,
+          headers: {
+            ...webappCorsHeaders(auth.origin),
+            'Content-Type': 'text/plain',
+            'Retry-After': '60',
+          },
+        });
+      }
+
+      const rawPatent = (url.searchParams.get('patent') || '').trim().toUpperCase();
+      if (!/^(?:US|EP|WO)[A-Z0-9]{6,20}$/.test(rawPatent)) {
+        return new Response(`Invalid publication number: "${rawPatent}"`, {
+          status: 400,
+          headers: { ...webappCorsHeaders(auth.origin), 'Content-Type': 'text/plain' },
+        });
+      }
+
+      try {
+        const gpResp = await fetch(
+          `https://patents.google.com/patent/${encodeURIComponent(rawPatent)}/en`,
+          {
+            headers: { 'Accept': 'text/html' },
+            signal: AbortSignal.timeout(15000),
+          }
+        );
+        if (!gpResp.ok) {
+          return new Response(`Publication lookup failed: HTTP ${gpResp.status}`, {
+            status: 502,
+            headers: { ...webappCorsHeaders(auth.origin), 'Content-Type': 'text/plain' },
+          });
+        }
+        const html = await gpResp.text();
+        const paragraphs = extractParagraphsFromHtml(html);
+        const invMatch = html.match(/<meta\b[^>]*name=["']DC\.contributor["'][^>]*scheme=["']inventor["'][^>]*content=["']([^"']+)["']/i)
+          || html.match(/<meta\b[^>]*content=["']([^"']+)["'][^>]*name=["']DC\.contributor["'][^>]*scheme=["']inventor["']/i);
+        const inventorFull = invMatch ? invMatch[1].trim() : null;
+        return new Response(JSON.stringify({ patentId: rawPatent, inventorFull, paragraphs }), {
+          status: 200,
+          headers: {
+            ...webappCorsHeaders(auth.origin),
+            'Content-Type': 'application/json',
+          },
+        });
+      } catch (err) {
+        return new Response(`Publication lookup failed: ${err.message}`, {
+          status: 502,
+          headers: { ...webappCorsHeaders(auth.origin), 'Content-Type': 'text/plain' },
+        });
+      }
+    }
+
     // 4. Cache routes: GET /cache (read) and POST /cache (operator create), PUT (repair), DELETE (remove)
     if (path === '/cache') {
       const rawPatent = url.searchParams.get('patent') || '';
@@ -794,7 +955,8 @@ export default {
         );
       }
 
-      const corsH = matchOrigin(request) ? webappCorsHeaders(matchOrigin(request)) : corsHeaders();
+      const matchedOrigin = auth?.method === 'origin' ? auth.origin : matchOrigin(request);
+      const corsH = matchedOrigin ? webappCorsHeaders(matchedOrigin) : corsHeaders();
       const respond = (body, status) => new Response(body, {
         status, headers: { ...corsH, 'Content-Type': 'text/plain' },
       });
@@ -831,29 +993,13 @@ export default {
           return respond('Deleted', 200);
         }
         // Read a bounded stream; do not trust Content-Length or buffer an unlimited body.
-        const reader = request.body?.getReader();
-        const chunks = [];
-        let size = 0;
-        if (reader) {
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              size += value.byteLength;
-              if (size > MAX_CACHE_BYTES) {
-                await reader.cancel();
-                return respond('Cache payload too large', 413);
-              }
-              chunks.push(value);
-            }
-          } finally { reader.releaseLock(); }
+        const bodyRead = await readBoundedBody(request, MAX_CACHE_BYTES);
+        if (bodyRead.tooLarge) {
+          return respond('Cache payload too large', 413);
         }
         let payload;
         try {
-          const bytes = new Uint8Array(size);
-          let offset = 0;
-          for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-          payload = JSON.parse(new TextDecoder().decode(bytes));
+          payload = JSON.parse(bodyRead.text);
         } catch { return respond('Invalid JSON body', 400); }
         if (!validateCachePayload(payload, version)) return respond('Invalid cache payload', 400);
         if (request.method === 'POST' && await env.PATENT_CACHE.get(key) !== null) {

@@ -113,6 +113,41 @@
       box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
     }
 
+    input[type="text"] {
+      display: block;
+      width: 100%;
+      padding: 8px 12px;
+      font-size: 13px;
+      font-family: 'SF Mono', Consolas, monospace;
+      color: #1e293b;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      margin-top: 8px;
+    }
+    input[type="text"]:focus {
+      outline: none;
+      border-color: #2563eb;
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+    }
+    .preview-box {
+      margin-top: 10px;
+      padding: 8px 12px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      font-family: 'SF Mono', Consolas, monospace;
+      font-size: 12px;
+      color: #0f172a;
+    }
+    .preview-label {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      font-size: 11px;
+      color: #64748b;
+      display: block;
+      margin-bottom: 2px;
+    }
+
     /* Checkbox setting */
     .checkbox-row {
       display: flex;
@@ -211,6 +246,36 @@
         </select>
       </div>
 
+      <!-- Citation Style & Templates -->
+      <div class="setting-group">
+        <div class="setting-label">
+          <label for="citationFormat">Citation style</label>
+          <span class="saved-feedback" id="formatSaved">Saved</span>
+        </div>
+        <p class="setting-description">Choose a firm or filing citation format. Applies across Google Patents pages.</p>
+        <select id="citationFormat">
+          <option value="short">Short (4:15-22)</option>
+          <option value="long">Long (Col. 4, ll. 15-22)</option>
+          <option value="bluebook">Bluebook (U.S. Pat. No. 11,427,642, col. 4, ll. 15–22)</option>
+          <option value="inventor">First Inventor (Smith, col. 4, ll. 15–22)</option>
+          <option value="ptab">PTAB / Exhibit ('642 patent, 4:15–22)</option>
+          <option value="custom">Custom template…</option>
+        </select>
+        <div id="customTemplateGroup" style="display:none; margin-top: 8px;">
+          <input type="text" id="customTemplate" placeholder="{inventor}, {longColLine}">
+          <p class="setting-description" style="margin-top: 4px; margin-bottom: 0;">
+            Tokens: {inventor}, {shortPat}, {fullPat}, {formattedPat}, {exhibit}, {col}, {lines}, {colLine}, {longColLine}, {claim}, {quote}
+          </p>
+        </div>
+        <div id="exhibitGroup" style="display:none; margin-top: 8px;">
+          <input type="text" id="exhibitNumber" placeholder="Optional Exhibit # (e.g. 1001)">
+        </div>
+        <div class="preview-box">
+          <span class="preview-label">Live preview (granted patent):</span>
+          <span id="citationPreview">4:15-22</span>
+        </div>
+      </div>
+
       <!-- Include Patent Number -->
       <div class="setting-group">
         <div class="setting-label">
@@ -220,7 +285,17 @@
           <input type="checkbox" id="includePatentNumber">
           <label for="includePatentNumber">Include patent number</label>
         </div>
-        <p class="setting-description" style="margin-top: 8px;">Prefix the citation with the patent number (e.g., "US10123456: Col. 5, ll. 12–14").</p>
+        <p class="setting-description" style="margin-top: 8px;">For Short/Long styles, prefix with the short patent number (e.g., "'642 Pat., 4:15-22" or "'456 App., ¶ [0045]").</p>
+        <div class="checkbox-row" style="margin-top: 12px;">
+          <input type="checkbox" id="includeClaimNumber">
+          <label for="includeClaimNumber">Prefix claim number when citing claims</label>
+          <span class="saved-feedback" id="claimNumSaved">Saved</span>
+        </div>
+        <div class="checkbox-row" style="margin-top: 10px;">
+          <input type="checkbox" id="autoSaveBasket">
+          <label for="autoSaveBasket">Auto-save citations to Citation Basket</label>
+          <span class="saved-feedback" id="basketSaved">Saved</span>
+        </div>
       </div>
 
       <!-- Debug Mode (DBG-01) -->
@@ -254,7 +329,7 @@
     <footer class="footer">
       <span id="version"></span>
       <span class="footer-sep">·</span>
-      <a id="privacyLink" href="https://tonyrowles.github.io/patent-cite-tool/privacy" target="_blank">Privacy Policy</a>
+      <a id="privacyLink" href="https://tonyrowles.github.io/patent-cite-tool/privacy" target="_blank" rel="noopener noreferrer">Privacy Policy</a>
     </footer>
 
   </div>

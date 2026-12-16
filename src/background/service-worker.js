@@ -8,7 +8,7 @@
  * - Set badge indicators for error/unavailable states
  */
 
-import { MSG, STATUS, PATENT_TYPE } from '../shared/constants.js';
+import { MSG, EXT_MSG, STATUS, PATENT_TYPE } from '../shared/constants.js';
 import { submitReport, drainQueueOnce } from '../shared/report-transport.js';
 import { installErrorBuffer } from '../content/report-dialog.js';
 
@@ -48,9 +48,64 @@ function setTabIcon(tabId, state) {
   chrome.action.setIcon({ path: ICON_PATHS[state], tabId });
 }
 
-// ---------------------------------------------------------------------------
-// Offscreen document management
-// ---------------------------------------------------------------------------
+/**
+ * Set or clear the toolbar badge scoped to a specific tab when available,
+ * preventing an error/unavailable patent in one tab from showing on other tabs.
+ */
+function setTabBadge(tabId, text, color = null) {
+  const textDetails = tabId ? { text, tabId } : { text };
+  chrome.action.setBadgeText(textDetails);
+  if (color) {
+    const colorDetails = tabId ? { color, tabId } : { color };
+    chrome.action.setBadgeBackgroundColor(colorDetails);
+  }
+}
+
+/**
+ * Persist patent state both per-tab (patentsByTab) and to legacy currentPatent
+ * so multi-tab sessions never clobber one another while preserving popup/options
+ * and report-dialog compatibility.
+ */
+async function savePatentState(patent) {
+  const data = await chrome.storage.local.get('patentsByTab');
+  const byTab = (data.patentsByTab && typeof data.patentsByTab === 'object') ? { ...data.patentsByTab } : {};
+  if (patent.tabId != null) {
+    byTab[String(patent.tabId)] = patent;
+  }
+  await chrome.storage.local.set({ currentPatent: patent, patentsByTab: byTab });
+}
+
+/**
+ * Look up the tracked patent record for an incoming offscreen result by patentId.
+ * Checks patentsByTab first so concurrent tabs finish independently.
+ */
+async function findPatentForMessage(patentId) {
+  const data = await chrome.storage.local.get(['currentPatent', 'patentsByTab']);
+  const byTab = (data.patentsByTab && typeof data.patentsByTab === 'object') ? data.patentsByTab : {};
+  if (patentId) {
+    for (const rec of Object.values(byTab)) {
+      if (rec && rec.patentId === patentId) return rec;
+    }
+  }
+  const current = data.currentPatent;
+  if (!current) return null;
+  if (patentId && current.patentId !== patentId) return null;
+  return current;
+}
+
+// Clean up per-tab state when a tab closes
+chrome.tabs.onRemoved?.addListener(async (tabId) => {
+  try {
+    const data = await chrome.storage.local.get('patentsByTab');
+    const byTab = data.patentsByTab;
+    if (byTab && Object.prototype.hasOwnProperty.call(byTab, String(tabId))) {
+      delete byTab[String(tabId)];
+      await chrome.storage.local.set({ patentsByTab: byTab });
+    }
+  } catch {
+    // Non-critical cleanup
+  }
+});
 
 let creatingOffscreen = null;
 
@@ -79,8 +134,11 @@ async function ensureOffscreenDocument() {
     justification: 'Fetch and store patent PDF for citation processing',
   });
 
-  await creatingOffscreen;
-  creatingOffscreen = null;
+  try {
+    await creatingOffscreen;
+  } finally {
+    creatingOffscreen = null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -91,30 +149,37 @@ chrome.runtime.onInstalled.addListener(() => {
   // Disable action by default on all pages
   chrome.action.disable();
 
-  // Enable only on patents.google.com/patent/US... pages
+  // Enable on patents.google.com/patent/{US,EP,WO}... pages
+  const PATENT_PREFIXES = ['/patent/US', '/patent/EP', '/patent/WO'];
   chrome.declarativeContent.onPageChanged.removeRules(undefined, () => {
     chrome.declarativeContent.onPageChanged.addRules([
       {
-        conditions: [
+        conditions: PATENT_PREFIXES.map((pathPrefix) =>
           new chrome.declarativeContent.PageStateMatcher({
             pageUrl: {
               hostEquals: 'patents.google.com',
-              pathPrefix: '/patent/US',
+              pathPrefix,
               schemes: ['https'],
             },
-          }),
-        ],
+          })
+        ),
         actions: [new chrome.declarativeContent.ShowAction()],
       },
     ]);
   });
 
-  // Context menu for citation
-  chrome.contextMenus.create({
-    id: 'get-patent-citation',
-    title: 'Get Citation',
-    contexts: ['selection'],
-    documentUrlPatterns: ['https://patents.google.com/patent/US*'],
+  // Context menu for citation — clear first to avoid duplicate-id errors on reload/update
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: 'get-patent-citation',
+      title: 'Get Citation',
+      contexts: ['selection'],
+      documentUrlPatterns: [
+        'https://patents.google.com/patent/US*',
+        'https://patents.google.com/patent/EP*',
+        'https://patents.google.com/patent/WO*',
+      ],
+    });
   });
 
   drainQueueOnce().catch(() => {}); // drain on install/update (D-02) — fire-and-forget
@@ -157,6 +222,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handleLookupPosition(message, sender);
   } else if (message.type === MSG.CITATION_RESULT) {
     handleCitationResult(message);
+  } else if (message.type === EXT_MSG.REVERSE_LOOKUP) {
+    handleReverseLookup(message, sender);
+  } else if (message.type === EXT_MSG.REVERSE_LOOKUP_RESULT) {
+    handleReverseLookupResult(message);
+  } else if (message.type === EXT_MSG.GET_TAB_STATUS) {
+    handleGetTabStatus(message.tabId, sendResponse);
+    return true;
   } else if (message.type === MSG.USPTO_FETCH_RESULT) {
     handleUsptoFetchResult(message);
   } else if (message.type === MSG.CACHE_HIT_RESULT) {
@@ -184,17 +256,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 async function handlePdfLinkFound(message, tabId) {
   const { patentId, patentType, kindCode, pdfUrl } = message;
 
-  await chrome.storage.local.set({
-    currentPatent: {
+  // For published applications (US A1/A2/A9, EP, WO), paragraph citations use DOM — mark ready immediately
+  if (patentType === PATENT_TYPE.APPLICATION) {
+    await savePatentState({
       patentId,
       patentType,
       kindCode,
-      pdfUrl,
+      pdfUrl: pdfUrl || null,
       tabId,
-      status: STATUS.FETCHING,
-      source: 'google',
+      status: STATUS.READY,
+      source: 'dom',
       error: null,
-    },
+    });
+    setTabBadge(tabId, '');
+    setTabIcon(tabId, 'active');
+    return;
+  }
+
+  await savePatentState({
+    patentId,
+    patentType,
+    kindCode,
+    pdfUrl,
+    tabId,
+    status: STATUS.FETCHING,
+    source: 'google',
+    error: null,
   });
 
   // Transition toolbar icon: gray -> partial (patent detected, fetching/parsing)
@@ -211,7 +298,7 @@ async function handlePdfLinkFound(message, tabId) {
 
 /**
  * Handle PDF link not found from content script.
- * For grant patents, check cache first then try USPTO fallback. For applications, set UNAVAILABLE.
+ * For grant patents, check cache first then try USPTO fallback. For applications, mark DOM-ready.
  */
 async function handlePdfUnavailable(message, tabId) {
   const { patentId, patentType, kindCode } = message;
@@ -219,18 +306,17 @@ async function handlePdfUnavailable(message, tabId) {
   if (patentType === PATENT_TYPE.GRANT) {
     // Grant patents have eGrant PDFs — check cache first, then try USPTO fallback
     console.log(`[SW] No Google PDF link for ${patentId}, checking cache before USPTO fallback`);
-    await chrome.storage.local.set({
-      currentPatent: {
-        patentId,
-        patentType,
-        kindCode,
-        pdfUrl: null,
-        tabId,
-        status: STATUS.FETCHING,
-        source: null,
-        error: null,
-      },
+    await savePatentState({
+      patentId,
+      patentType,
+      kindCode,
+      pdfUrl: null,
+      tabId,
+      status: STATUS.FETCHING,
+      source: null,
+      error: null,
     });
+    setTabIcon(tabId, 'partial');
     await ensureOffscreenDocument();
     chrome.runtime.sendMessage({
       type: MSG.CHECK_CACHE,
@@ -238,22 +324,19 @@ async function handlePdfUnavailable(message, tabId) {
       pdfUrl: null,  // no Google PDF — CACHE_MISS will trigger USPTO fallback
     }).catch(err => console.warn('[SW] CHECK_CACHE send failed:', err.message));
   } else {
-    // Application patents have no eGrant PDFs — set UNAVAILABLE immediately
-    await chrome.storage.local.set({
-      currentPatent: {
-        patentId,
-        patentType,
-        kindCode,
-        pdfUrl: null,
-        tabId,
-        status: STATUS.UNAVAILABLE,
-        error: null,
-      },
+    // Published applications (US A1/A2/A9, EP, WO) cite via DOM paragraph markers — no PDF needed
+    await savePatentState({
+      patentId,
+      patentType,
+      kindCode,
+      pdfUrl: null,
+      tabId,
+      status: STATUS.READY,
+      source: 'dom',
+      error: null,
     });
-    // Amber badge indicates PDF unavailable (distinct from fetch error)
-    // Icon stays gray — gray + amber badge communicates "no PDF available"
-    chrome.action.setBadgeText({ text: '!' });
-    chrome.action.setBadgeBackgroundColor({ color: '#F59E0B' });
+    setTabBadge(tabId, '');
+    setTabIcon(tabId, 'active');
   }
 }
 
@@ -262,15 +345,14 @@ async function handlePdfUnavailable(message, tabId) {
  * Update patent status and badge indicator accordingly.
  */
 async function handlePdfFetchResult(message) {
-  const data = await chrome.storage.local.get('currentPatent');
-  const patent = data.currentPatent;
-  if (!patent) return;
+  const patent = await findPatentForMessage(message.patentId);
+  if (!patent || (message.patentId && patent.patentId !== message.patentId)) return;
 
   if (message.success) {
     // Fetch succeeded — trigger PDF parsing
     patent.status = STATUS.PARSING;
     patent.error = null;
-    await chrome.storage.local.set({ currentPatent: patent });
+    await savePatentState(patent);
 
     // Send parse request to offscreen document
     chrome.runtime.sendMessage({
@@ -284,7 +366,7 @@ async function handlePdfFetchResult(message) {
       patent.status = STATUS.FETCHING;
       patent.source = null;
       patent.error = null;
-      await chrome.storage.local.set({ currentPatent: patent });
+      await savePatentState(patent);
       chrome.runtime.sendMessage({
         type: MSG.FETCH_USPTO_PDF,
         patentId: patent.patentId,
@@ -294,9 +376,8 @@ async function handlePdfFetchResult(message) {
       patent.status = STATUS.ERROR;
       patent.error = message.error;
       // Red badge indicates fetch error (distinct from amber unavailable)
-      chrome.action.setBadgeText({ text: '!' });
-      chrome.action.setBadgeBackgroundColor({ color: '#EF4444' });
-      await chrome.storage.local.set({ currentPatent: patent });
+      setTabBadge(patent.tabId, '!', '#EF4444');
+      await savePatentState(patent);
     }
   }
 }
@@ -306,9 +387,8 @@ async function handlePdfFetchResult(message) {
  * Update patent status based on parse success/failure.
  */
 async function handleParseResult(message) {
-  const data = await chrome.storage.local.get('currentPatent');
-  const patent = data.currentPatent;
-  if (!patent) return;
+  const patent = await findPatentForMessage(message.patentId);
+  if (!patent || (message.patentId && patent.patentId !== message.patentId)) return;
 
   if (message.success) {
     patent.status = STATUS.PARSED;
@@ -316,10 +396,10 @@ async function handleParseResult(message) {
     patent.columnCount = message.columnCount;
     patent.error = null;
     // Clear badge on success
-    chrome.action.setBadgeText({ text: '' });
+    setTabBadge(patent.tabId, '');
     // Transition toolbar icon: partial -> active (position map ready, citations enabled)
     setTabIcon(patent.tabId, 'active');
-    await chrome.storage.local.set({ currentPatent: patent });
+    await savePatentState(patent);
   } else if (message.error === 'no-text-layer') {
     if (patent.patentType === PATENT_TYPE.GRANT && patent.source !== 'uspto') {
       // Grant patent with no text layer from Google — try USPTO fallback
@@ -327,7 +407,7 @@ async function handleParseResult(message) {
       patent.status = STATUS.FETCHING;
       patent.source = null;
       patent.error = null;
-      await chrome.storage.local.set({ currentPatent: patent });
+      await savePatentState(patent);
       await ensureOffscreenDocument();
       chrome.runtime.sendMessage({
         type: MSG.FETCH_USPTO_PDF,
@@ -338,17 +418,15 @@ async function handleParseResult(message) {
       patent.status = STATUS.NO_TEXT_LAYER;
       patent.error = null;
       // Amber badge for no text layer (informational, not error)
-      chrome.action.setBadgeText({ text: '!' });
-      chrome.action.setBadgeBackgroundColor({ color: '#F59E0B' });
-      await chrome.storage.local.set({ currentPatent: patent });
+      setTabBadge(patent.tabId, '!', '#F59E0B');
+      await savePatentState(patent);
     }
   } else {
     patent.status = STATUS.ERROR;
     patent.error = message.error;
     // Red badge indicates parse error
-    chrome.action.setBadgeText({ text: '!' });
-    chrome.action.setBadgeBackgroundColor({ color: '#EF4444' });
-    await chrome.storage.local.set({ currentPatent: patent });
+    setTabBadge(patent.tabId, '!', '#EF4444');
+    await savePatentState(patent);
   }
 }
 
@@ -357,16 +435,15 @@ async function handleParseResult(message) {
  * On success, trigger existing parse pipeline. On failure, set UNAVAILABLE.
  */
 async function handleUsptoFetchResult(message) {
-  const data = await chrome.storage.local.get('currentPatent');
-  const patent = data.currentPatent;
-  if (!patent) return;
+  const patent = await findPatentForMessage(message.patentId);
+  if (!patent || (message.patentId && patent.patentId !== message.patentId)) return;
 
   if (message.success) {
     // USPTO fetch succeeded — feed into the same parse pipeline (UPTO-03)
     patent.status = STATUS.PARSING;
     patent.source = 'uspto';
     patent.error = null;
-    await chrome.storage.local.set({ currentPatent: patent });
+    await savePatentState(patent);
 
     chrome.runtime.sendMessage({
       type: MSG.PARSE_PDF,
@@ -376,11 +453,10 @@ async function handleUsptoFetchResult(message) {
     // Both Google and USPTO failed — exhausted all sources
     patent.status = STATUS.UNAVAILABLE;
     patent.error = null;
-    await chrome.storage.local.set({ currentPatent: patent });
+    await savePatentState(patent);
 
     // Amber badge: both sources failed, no PDF available
-    chrome.action.setBadgeText({ text: '!' });
-    chrome.action.setBadgeBackgroundColor({ color: '#F59E0B' });
+    setTabBadge(patent.tabId, '!', '#F59E0B');
   }
 }
 
@@ -390,9 +466,8 @@ async function handleUsptoFetchResult(message) {
  */
 async function handleCacheHitResult(message) {
   console.log(`[SW] Cache HIT for ${message.patentId} — skipping PDF fetch/parse`);
-  const data = await chrome.storage.local.get('currentPatent');
-  const patent = data.currentPatent;
-  if (!patent) return;
+  const patent = await findPatentForMessage(message.patentId);
+  if (!patent || (message.patentId && patent.patentId !== message.patentId)) return;
 
   patent.status = STATUS.PARSED;
   patent.source = null; // WR-01: clear source so getPdfParseStatus returns 'cache-hit'
@@ -400,10 +475,10 @@ async function handleCacheHitResult(message) {
   patent.columnCount = message.columnCount;
   patent.error = null;
   // Clear badge on cache hit success
-  chrome.action.setBadgeText({ text: '' });
+  setTabBadge(patent.tabId, '');
   // Transition toolbar icon: gray -> active (instant ready via cache hit)
   setTabIcon(patent.tabId, 'active');
-  await chrome.storage.local.set({ currentPatent: patent });
+  await savePatentState(patent);
 }
 
 /**
@@ -475,6 +550,54 @@ function handleCitationResult(message) {
     type: MSG.CITATION_RESULT,
     ...result,
   }).catch(err => console.warn('[SW] CITATION_RESULT forward failed:', err.message));
+}
+
+/**
+ * Forward a reverse citation lookup ("5:12-14", "Col. 5, ll. 12-14") to offscreen.
+ */
+async function handleReverseLookup(message, sender) {
+  const tabId = message.tabId || sender.tab?.id;
+  if (!tabId) return;
+
+  try {
+    await ensureOffscreenDocument();
+    await chrome.runtime.sendMessage({
+      type: EXT_MSG.REVERSE_LOOKUP,
+      query: message.query,
+      patentId: message.patentId,
+      tabId,
+    });
+  } catch (error) {
+    console.warn('[SW] Reverse lookup forward failed:', error.message);
+    chrome.tabs.sendMessage(tabId, {
+      type: EXT_MSG.REVERSE_LOOKUP_RESULT,
+      success: false,
+      error: 'lookup-failed',
+    }).catch(() => {});
+  }
+}
+
+/**
+ * Forward reverse lookup result from offscreen back to the originating tab.
+ */
+function handleReverseLookupResult(message) {
+  const { tabId, ...result } = message;
+  if (!tabId) return;
+
+  chrome.tabs.sendMessage(tabId, {
+    type: EXT_MSG.REVERSE_LOOKUP_RESULT,
+    ...result,
+  }).catch(err => console.warn('[SW] REVERSE_LOOKUP_RESULT forward failed:', err.message));
+}
+
+/**
+ * Handle per-tab status request (falls back to currentPatent).
+ */
+async function handleGetTabStatus(tabId, sendResponse) {
+  const data = await chrome.storage.local.get(['patentsByTab', 'currentPatent']);
+  const byTab = data.patentsByTab || {};
+  const patent = (tabId != null && byTab[String(tabId)]) ? byTab[String(tabId)] : (data.currentPatent || null);
+  sendResponse(patent);
 }
 
 /**

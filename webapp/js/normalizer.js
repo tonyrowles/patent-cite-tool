@@ -31,9 +31,19 @@ export function normalizePatentInput(raw) {
   if (!raw || typeof raw !== 'string') return '';
   // Strip commas, spaces (any Unicode whitespace), hyphens
   const stripped = raw.replace(/[\s,\-]/g, '').toUpperCase();
-  // Add US prefix if absent
-  if (stripped.startsWith('US')) return stripped;
+  // Preserve explicit US / EP / WO prefixes; default bare numbers to US
+  if (/^(?:US|EP|WO)/.test(stripped)) return stripped;
   return 'US' + stripped;
+}
+
+/**
+ * Returns true if the normalized/raw publication uses paragraph citations
+ * (US published applications A1/A2/A9/20XXXXXXXXX, or EP / WO publications).
+ */
+export function isParagraphPublication(raw) {
+  if (!raw || typeof raw !== 'string') return false;
+  if (/^(?:EP|WO)/i.test(raw.trim())) return true;
+  return isPublishedApplication(raw);
 }
 
 /**

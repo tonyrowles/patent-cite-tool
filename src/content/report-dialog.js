@@ -66,10 +66,22 @@ function isExtensionTagged(args) {
  * @param {'error'|'warn'} level
  * @param {unknown[]} args - Console arguments to serialize
  */
+function serializeLogArg(arg) {
+  if (typeof arg === 'string') return arg;
+  if (arg instanceof Error) {
+    return arg.message ? `${arg.name}: ${arg.message}` : String(arg);
+  }
+  try {
+    return JSON.stringify(arg);
+  } catch {
+    return String(arg);
+  }
+}
+
 async function appendToBuffer(level, args) {
   try {
     const message = args
-      .map(a => (typeof a === 'string' ? a : JSON.stringify(a)))
+      .map(serializeLogArg)
       .join(' ')
       .substring(0, 500);
 
@@ -664,9 +676,11 @@ export function showReportDialog(mountContext, reportOutcome, selectionRect, tri
   const diagnostics = getReportDiagnostics();
 
   // -----------------------------------------------------------------------
-  // Sticky toggle state — load async, default false
+  // Sticky toggle state — load async, default true (include selection unless saved off)
   // -----------------------------------------------------------------------
   let includeSelectionText = true; // default; overwritten after storage resolves
+  let dialogDismissed = false;
+  let submitting = false;
 
   // -----------------------------------------------------------------------
   // Build style element
@@ -957,10 +971,14 @@ export function showReportDialog(mountContext, reportOutcome, selectionRect, tri
       includeSelectionText = !saved;
       selectionRow.style.display = (saved && hasSelection) ? 'none' : '';
     }
-    submitBtn.disabled = false; // preference loaded — safe to submit
+    if (!dialogDismissed && !submitting) {
+      submitBtn.disabled = false; // preference loaded — safe to submit
+    }
   }).catch(() => {
     // Default: include selection text
-    submitBtn.disabled = false; // unblock on storage error
+    if (!dialogDismissed && !submitting) {
+      submitBtn.disabled = false; // unblock on storage error
+    }
   });
 
   selectionToggle.addEventListener('change', () => {
@@ -1035,7 +1053,14 @@ export function showReportDialog(mountContext, reportOutcome, selectionRect, tri
   // RESEARCH Pitfall 1: panel removed FIRST, then toast called safely.
   // Mode-aware: shadow mode restores focus to triggerEl; page mode does not.
   // -----------------------------------------------------------------------
+  let clickOutsideTimer = null;
+
   function dismissDialog() {
+    dialogDismissed = true;
+    if (clickOutsideTimer !== null) {
+      clearTimeout(clickOutsideTimer);
+      clickOutsideTimer = null;
+    }
     removeTrap();
     document.removeEventListener('mousedown', clickOutsideHandler);
     panel.remove();
@@ -1067,8 +1092,9 @@ export function showReportDialog(mountContext, reportOutcome, selectionRect, tri
   // WR-03: page mode is an inline section — not a floating modal. Clicking elsewhere on
   // the options page (e.g. the trigger-mode select) must NOT silently discard a composed
   // report. Escape and Cancel are the dismiss paths in page mode.
-  setTimeout(() => {
-    if (mountContext.mode === 'shadow') {
+  clickOutsideTimer = setTimeout(() => {
+    clickOutsideTimer = null;
+    if (!dialogDismissed && mountContext.mode === 'shadow') {
       document.addEventListener('mousedown', clickOutsideHandler);
     }
   }, 100);
@@ -1117,6 +1143,7 @@ export function showReportDialog(mountContext, reportOutcome, selectionRect, tri
     }
 
     // Loading state (UI-SPEC Submit button loading)
+    submitting = true;
     submitBtn.disabled = true;
     submitBtn.textContent = 'Submitting…';
 
@@ -1175,11 +1202,15 @@ export function showReportDialog(mountContext, reportOutcome, selectionRect, tri
         };
       }
 
-      // triggerMode comes from whatever cachedSettings is in the surrounding context
-      // We use an empty object here — content-script sets triggerMode in cachedSettings
-      // but report-dialog.js doesn't have direct access to it without coupling.
-      // We supply null so buildReportPayload can handle it gracefully.
-      const settings = { triggerMode: null };
+      // Read live triggerMode preference from sync storage (graceful null fallback)
+      let triggerMode = null;
+      try {
+        const synced = await chrome.storage.sync.get({ triggerMode: 'floating-button' });
+        triggerMode = synced?.triggerMode ?? null;
+      } catch {
+        triggerMode = null;
+      }
+      const settings = { triggerMode };
 
       const noteValue = noteTextarea.value.trim() || null;
 
@@ -1218,6 +1249,7 @@ export function showReportDialog(mountContext, reportOutcome, selectionRect, tri
         // Page mode: inline confirmation — no toast (toasts require a citation-UI rect / UI-SPEC §4g).
         // Rate-limited: keep the panel open and show an inline error above Submit.
         if (result?.rateLimited) {
+          submitting = false;
           submitBtn.disabled = false;
           submitBtn.textContent = 'Submit report';
           // Show inline rate-limit error above the button row
@@ -1263,6 +1295,7 @@ export function showReportDialog(mountContext, reportOutcome, selectionRect, tri
           selectionRect
         );
       } else {
+        submitting = false;
         submitBtn.disabled = false;
         submitBtn.textContent = 'Submit report';
         const existingErr = panel.querySelector('.cite-report-rate-error');

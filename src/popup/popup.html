@@ -1,10 +1,11 @@
 <!DOCTYPE html>
 <html>
 <head>
+  <meta charset="UTF-8">
   <style>
     body {
-      width: 280px;
-      padding: 12px 16px;
+      width: 310px;
+      padding: 12px 14px;
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
       font-size: 13px;
       color: #1a1a1a;
@@ -28,11 +29,140 @@
     .patent-id { font-weight: 600; font-family: monospace; }
     .error-detail { font-size: 12px; margin-top: 4px; opacity: 0.8; }
     .parse-stats { font-size: 12px; margin-top: 4px; opacity: 0.8; }
+    .section {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid #e5e7eb;
+    }
+    .section-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: #6b7280;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      margin-bottom: 6px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .jump-row {
+      display: flex;
+      gap: 6px;
+    }
+    .jump-input {
+      flex: 1;
+      border: 1px solid #d1d5db;
+      border-radius: 5px;
+      padding: 5px 8px;
+      font-family: 'SF Mono', Consolas, monospace;
+      font-size: 12px;
+      outline: none;
+    }
+    .jump-input:focus {
+      border-color: #2563eb;
+    }
+    .btn {
+      border: 1px solid #d1d5db;
+      border-radius: 5px;
+      background: #f9fafb;
+      color: #374151;
+      font-size: 11px;
+      font-weight: 500;
+      padding: 4px 8px;
+      cursor: pointer;
+    }
+    .btn:hover { background: #f3f4f6; }
+    .btn-primary {
+      background: #2563eb;
+      border-color: #2563eb;
+      color: #fff;
+    }
+    .btn-primary:hover { background: #1d4ed8; }
+    .basket-actions {
+      display: flex;
+      gap: 5px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+    }
+    .basket-list {
+      max-height: 150px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .basket-item {
+      background: #f9fafb;
+      border: 1px solid #e5e7eb;
+      border-radius: 5px;
+      padding: 5px 7px;
+      font-size: 11px;
+    }
+    .basket-item-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+    .basket-cite {
+      font-family: 'SF Mono', Consolas, monospace;
+      font-weight: 600;
+      color: #111827;
+    }
+    .basket-quote {
+      color: #4b5563;
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .basket-del {
+      border: none;
+      background: none;
+      color: #9ca3af;
+      cursor: pointer;
+      font-size: 13px;
+      padding: 0 2px;
+    }
+    .basket-del:hover { color: #b91c1c; }
+    .basket-empty {
+      font-size: 11px;
+      color: #9ca3af;
+    }
+    .hint {
+      font-size: 10px;
+      color: #9ca3af;
+      margin-top: 3px;
+    }
   </style>
 </head>
 <body>
   <h1>Patent Citation Tool</h1>
   <div id="content"></div>
+
+  <div class="section">
+    <div class="section-title">
+      <span>Jump to citation</span>
+      <span style="font-weight:400;text-transform:none;">Ctrl+Shift+L</span>
+    </div>
+    <div class="jump-row">
+      <input id="jumpInput" class="jump-input" type="text" placeholder="5:12-14 or [0045]">
+      <button id="jumpBtn" class="btn btn-primary" type="button">Go</button>
+    </div>
+    <div id="jumpError" class="hint" style="color:#b91c1c;display:none;"></div>
+  </div>
+
+  <div class="section">
+    <div class="section-title">
+      <span id="basketTitle">Citation Basket (0)</span>
+    </div>
+    <div id="basketActions" class="basket-actions" style="display:none;">
+      <button id="exportMdBtn" class="btn" type="button">Copy Markdown</button>
+      <button id="exportTsvBtn" class="btn" type="button">Copy TSV</button>
+      <button id="clearBasketBtn" class="btn" type="button">Clear</button>
+    </div>
+    <div id="basketList" class="basket-list"></div>
+  </div>
 
   <div style="margin-top: 12px; text-align: center;">
     <a id="settingsLink" href="#" style="font-size: 11px; color: #6b7280; text-decoration: underline; cursor: pointer;">Settings</a>
@@ -40,6 +170,6 @@
     <a id="reportLink" href="#" style="font-size: 11px; color: #6b7280; text-decoration: underline; cursor: pointer;">Report a problem</a>
   </div>
 
-  <script src="popup.js"></script>
+  <script type="module" src="popup.js"></script>
 </body>
 </html>

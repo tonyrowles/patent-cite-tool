@@ -497,4 +497,62 @@ describe('POST /report', () => {
       expect(response.status).toBe(401);
     });
   });
+
+  describe('security hardening: patentUrl sanitization & streaming body cap', () => {
+    it('sanitizes untrusted/markdown-injecting patentUrl to canonical patents.google.com URL', async () => {
+      const patent = '12505021';
+      const maliciousBody = {
+        ...makeBody(patent),
+        patentUrl: 'https://evil.example/phish) [Click Here](https://evil.example',
+      };
+      const ctx = createExecutionContext();
+      const response = await worker.fetch(makeReportRequest(maliciousBody, '10.0.0.21'), env, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(response.status).toBe(201);
+
+      const { fingerprint } = await response.json();
+      const listed = await env.BUG_REPORTS.list({ prefix: `report:${fingerprint}:` });
+      expect(listed.keys.length).toBeGreaterThanOrEqual(1);
+      const record = await env.BUG_REPORTS.get(listed.keys[0].name, { type: 'json' });
+      expect(record.patentUrl).toBe(`https://patents.google.com/patent/US${patent}`);
+    });
+
+    it('preserves valid https://patents.google.com/patent/... URLs', async () => {
+      const patent = '12505022';
+      const validUrl = `https://patents.google.com/patent/US${patent}B2/en`;
+      const ctx = createExecutionContext();
+      const response = await worker.fetch(
+        makeReportRequest({ ...makeBody(patent), patentUrl: validUrl }, '10.0.0.22'),
+        env, ctx
+      );
+      await waitOnExecutionContext(ctx);
+      expect(response.status).toBe(201);
+
+      const { fingerprint } = await response.json();
+      const listed = await env.BUG_REPORTS.list({ prefix: `report:${fingerprint}:` });
+      const record = await env.BUG_REPORTS.get(listed.keys[0].name, { type: 'json' });
+      expect(record.patentUrl).toBe(validUrl);
+    });
+
+    it('rejects streamed POST /report > 64 KB without Content-Length with 413', async () => {
+      const request = new Request('https://worker.example.com/report', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${TEST_TOKEN}`,
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '10.0.0.23',
+        },
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array(65537).fill(65));
+            controller.close();
+          },
+        }),
+      });
+      const ctx = createExecutionContext();
+      const response = await worker.fetch(request, env, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(response.status).toBe(413);
+    });
+  });
 });

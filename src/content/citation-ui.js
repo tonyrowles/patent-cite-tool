@@ -17,25 +17,30 @@
  */
 
 import { showReportDialog } from './report-dialog.js';
+import { formatQuoteWithCitation } from '../shared/citation-formatter.js';
 
 let citationHost = null;
 let citationShadow = null;
 
 /** Module-level handle for the popup click-outside mousedown handler (CR-02). */
 let _popupClickOutsideHandler = null;
-// Phase 5 bugfix: the error popup auto-dismisses after 4s. If the user opens the
-// Report dialog (mounted in the SAME shadow host) from an error popup, that timer
-// fires dismissCitationUI() and wipes the live dialog. Store the timer id so the
-// dialog open can cancel it (alongside the click-outside handler).
+/** Pending timer that registers _popupClickOutsideHandler after 100ms. */
+let _popupClickOutsideTimer = null;
+// Phase 5 bugfix: error popups and toasts auto-dismiss via a timer. Store the
+// timer id so replacing UI or opening the Report dialog cancels any prior timer.
 let _popupDismissTimer = null;
 
 /**
- * Cancel the popup's click-outside mousedown handler AND its pending auto-dismiss
- * timer. Must be called before the Report dialog goes live so neither the popup
- * handler nor its timer calls dismissCitationUI() while the dialog is open
- * (CR-02 + the 4s error-popup auto-dismiss).
+ * Cancel the popup's click-outside mousedown handler (or its pending registration
+ * timer) AND any pending auto-dismiss timer. Must be called before replacing UI,
+ * dismissing UI, or opening the Report dialog so stale handlers/timers never
+ * leak or tear down a newer UI.
  */
 export function cancelPopupClickOutside() {
+  if (_popupClickOutsideTimer !== null) {
+    clearTimeout(_popupClickOutsideTimer);
+    _popupClickOutsideTimer = null;
+  }
   if (_popupClickOutsideHandler) {
     document.removeEventListener('mousedown', _popupClickOutsideHandler);
     _popupClickOutsideHandler = null;
@@ -51,6 +56,10 @@ export function cancelPopupClickOutside() {
  * Reuses a single host element to avoid accumulating DOM nodes.
  */
 function getCitationHost() {
+  // Always cancel prior auto-dismiss timers and click-outside handlers before
+  // rendering new UI into the shared host.
+  cancelPopupClickOutside();
+
   if (citationHost && document.body.contains(citationHost)) {
     // Clear existing content
     while (citationShadow.firstChild) {
@@ -72,6 +81,7 @@ function getCitationHost() {
  * Remove all citation UI from the page.
  */
 export function dismissCitationUI() {
+  cancelPopupClickOutside();
   if (citationHost && document.body.contains(citationHost)) {
     citationHost.remove();
     citationHost = null;
@@ -136,7 +146,7 @@ export function showFloatingButton(rect, onClick) {
  * @param {string} [matchedText] - Matched text for advanced display.
  * @param {{ category: string|null, confidenceTier: string }|null} [reportOutcome] - Report outcome for button injection; null = no button (CAP-03 / TRIG-04).
  */
-export function showCitationPopup(citation, rect, confidence, displayMode, matchedText, reportOutcome = null) {
+export function showCitationPopup(citation, rect, confidence, displayMode, matchedText, reportOutcome = null, extras = null) {
   const { host, shadow } = getCitationHost();
 
   const style = document.createElement('style');
@@ -161,11 +171,68 @@ export function showCitationPopup(citation, rect, confidence, displayMode, match
   citeText.textContent = citation;
   row.appendChild(citeText);
 
+  // Subtle Claim N badge when citing inside the claims section
+  if (extras?.claimNumber) {
+    const claimBadge = document.createElement('span');
+    claimBadge.className = 'cite-claim-badge';
+    claimBadge.textContent = `Claim ${extras.claimNumber}`;
+    row.appendChild(claimBadge);
+  }
+
   const copyBtn = document.createElement('button');
   copyBtn.className = 'cite-copy-btn';
   copyBtn.title = 'Copy citation';
   copyBtn.textContent = 'Copy';
   row.appendChild(copyBtn);
+
+  // One-click "Copy Quote + Citation" button for pasting into briefs/claim charts
+  if (extras?.quoteText) {
+    const quoteBtn = document.createElement('button');
+    quoteBtn.className = 'cite-copy-btn cite-quote-btn';
+    quoteBtn.title = 'Copy cleaned quote with citation';
+    quoteBtn.textContent = 'Quote';
+    quoteBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const formatted = formatQuoteWithCitation(extras.quoteText, citation);
+      copyTextWithFallback(formatted, quoteBtn, 'Quote');
+    });
+    row.appendChild(quoteBtn);
+  }
+
+  // Inline line-numbered verification toggle when context lines are available
+  const hasContextLines = Array.isArray(extras?.contextLines) && extras.contextLines.length > 0;
+  let verifyPanel = null;
+  if (hasContextLines) {
+    const autoOpen = confidence < 0.95 || displayMode === 'advanced';
+    const verifyBtn = document.createElement('button');
+    verifyBtn.className = 'cite-copy-btn cite-verify-btn';
+    verifyBtn.title = 'Verify column & line numbers in PDF context';
+    verifyBtn.textContent = 'Verify';
+    verifyBtn.setAttribute('aria-expanded', String(autoOpen));
+    verifyBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!verifyPanel) return;
+      const nowOpen = verifyPanel.classList.toggle('open');
+      verifyBtn.setAttribute('aria-expanded', String(nowOpen));
+    });
+    row.appendChild(verifyBtn);
+  }
+
+  // Save to Citation Basket button
+  if (typeof extras?.onSaveBasket === 'function') {
+    const saveBtn = document.createElement('button');
+    saveBtn.className = 'cite-copy-btn cite-save-btn';
+    saveBtn.title = 'Save to Citation Basket';
+    saveBtn.textContent = extras.alreadySaved ? '✓ Saved' : '+ Save';
+    if (extras.alreadySaved) saveBtn.style.color = '#059669';
+    saveBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      extras.onSaveBasket();
+      saveBtn.textContent = '✓ Saved';
+      saveBtn.style.color = '#059669';
+    });
+    row.appendChild(saveBtn);
+  }
 
   // Confidence dot (always visible if not perfect)
   if (confidence < 0.95) {
@@ -211,6 +278,12 @@ export function showCitationPopup(citation, rect, confidence, displayMode, match
 
   popup.appendChild(row);
 
+  // Inline line-numbered PDF verification preview panel
+  if (hasContextLines) {
+    verifyPanel = buildVerifyPreviewElement(extras.contextLines, confidence < 0.95 || displayMode === 'advanced');
+    popup.appendChild(verifyPanel);
+  }
+
   // Advanced mode: show matched text and confidence detail
   if (displayMode === 'advanced') {
     if (matchedText) {
@@ -232,38 +305,11 @@ export function showCitationPopup(citation, rect, confidence, displayMode, match
   // Copy button handler
   copyBtn.addEventListener('click', (e) => {
     e.stopPropagation();
-    navigator.clipboard.writeText(citation).then(() => {
-      copyBtn.textContent = '✓ Copied!';
-      copyBtn.style.color = '#059669';
-      setTimeout(() => {
-        copyBtn.textContent = 'Copy';
-        copyBtn.style.color = '';
-      }, 1500);
-    }).catch(() => {
-      // Fallback for clipboard permission issues
-      try {
-        const textarea = document.createElement('textarea');
-        textarea.value = citation;
-        textarea.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
-        document.body.appendChild(textarea);
-        textarea.select();
-        document.execCommand('copy');
-        document.body.removeChild(textarea);
-        copyBtn.textContent = '✓ Copied!';
-        copyBtn.style.color = '#059669';
-        setTimeout(() => {
-          copyBtn.textContent = 'Copy';
-          copyBtn.style.color = '';
-        }, 1500);
-      } catch (fallbackErr) {
-        copyBtn.textContent = 'Failed';
-        setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500);
-      }
-    });
+    copyTextWithFallback(citation, copyBtn, 'Copy');
   });
 
   // Position popup
-  const popupWidth = 220;
+  const popupWidth = 340;
   let top = rect.bottom + 8;
   let left = rect.left;
 
@@ -282,14 +328,14 @@ export function showCitationPopup(citation, rect, confidence, displayMode, match
 
   shadow.appendChild(popup);
 
-  // Auto-dismiss on click outside after a short delay (CR-02: store handler so
-  // cancelPopupClickOutside() can remove it before the Report dialog opens).
-  setTimeout(() => {
+  // Auto-dismiss on click outside after a short delay (CR-02: store timer & handler
+  // so cancelPopupClickOutside() can clean them up cleanly).
+  _popupClickOutsideTimer = setTimeout(() => {
+    _popupClickOutsideTimer = null;
+    if (!citationHost) return;
     _popupClickOutsideHandler = function handler(e) {
       if (!citationHost || !citationHost.contains(e.target)) {
         dismissCitationUI();
-        document.removeEventListener('mousedown', _popupClickOutsideHandler);
-        _popupClickOutsideHandler = null;
       }
     };
     document.addEventListener('mousedown', _popupClickOutsideHandler);
@@ -424,7 +470,10 @@ export function showSuccessToast(citation, rect) {
 
   shadow.appendChild(pill);
 
-  setTimeout(() => dismissCitationUI(), 2000);
+  _popupDismissTimer = setTimeout(() => {
+    _popupDismissTimer = null;
+    dismissCitationUI();
+  }, 2000);
 }
 
 /**
@@ -467,7 +516,10 @@ export function showFailureToast(reason, rect) {
 
   shadow.appendChild(pill);
 
-  setTimeout(() => dismissCitationUI(), 4000);
+  _popupDismissTimer = setTimeout(() => {
+    _popupDismissTimer = null;
+    dismissCitationUI();
+  }, 4000);
 }
 
 // ---------------------------------------------------------------------------
@@ -512,12 +564,71 @@ function getCitationPopupCSS() {
       font-size: 13px;
       color: #1a1a1a;
       min-width: 120px;
-      max-width: 320px;
+      max-width: 440px;
     }
     .cite-row {
       display: flex;
       align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .cite-claim-badge {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: #eff6ff;
+      color: #1e40af;
+      border: 1px solid #bfdbfe;
+      white-space: nowrap;
+    }
+    .cite-verify-panel {
+      display: none;
+      margin-top: 8px;
+      border-top: 1px solid #e5e7eb;
+      padding-top: 6px;
+      font-family: 'SF Mono', 'Consolas', 'Monaco', monospace;
+      font-size: 11px;
+      line-height: 1.45;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+    .cite-verify-panel.open {
+      display: block;
+    }
+    .cite-verify-col-header {
+      font-size: 10px;
+      font-weight: 600;
+      color: #6b7280;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      margin: 4px 0 2px;
+    }
+    .cite-verify-line {
+      display: flex;
       gap: 8px;
+      padding: 1px 4px;
+      border-radius: 3px;
+      color: #4b5563;
+    }
+    .cite-verify-line.matched {
+      background: #fef9c3;
+      color: #111827;
+      font-weight: 600;
+    }
+    .cite-verify-ln {
+      width: 24px;
+      text-align: right;
+      color: #9ca3af;
+      flex-shrink: 0;
+      user-select: none;
+    }
+    .cite-verify-line.matched .cite-verify-ln {
+      color: #b45309;
+    }
+    .cite-verify-text {
+      flex: 1;
+      word-break: break-word;
     }
     .cite-text {
       font-family: 'SF Mono', 'Consolas', 'Monaco', monospace;
@@ -674,6 +785,247 @@ function getFailureToastCSS() {
 }
 
 // ---------------------------------------------------------------------------
-// Utility
+// Reverse-lookup quick-jump command bar (Ctrl+Shift+L) & shared UI helpers
 // ---------------------------------------------------------------------------
+
+function copyTextWithFallback(text, btn, defaultLabel) {
+  const showDone = () => {
+    btn.textContent = '✓ Copied!';
+    btn.style.color = '#059669';
+    setTimeout(() => {
+      btn.textContent = defaultLabel;
+      btn.style.color = '';
+    }, 1500);
+  };
+  navigator.clipboard.writeText(text).then(showDone).catch(() => {
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+      showDone();
+    } catch {
+      btn.textContent = 'Failed';
+      setTimeout(() => { btn.textContent = defaultLabel; }, 1500);
+    }
+  });
+}
+
+function buildVerifyPreviewElement(contextLines, isOpen) {
+  const panel = document.createElement('div');
+  panel.className = 'cite-verify-panel' + (isOpen ? ' open' : '');
+  let lastCol = null;
+  for (const line of contextLines) {
+    if (line.column !== lastCol) {
+      const colHeader = document.createElement('div');
+      colHeader.className = 'cite-verify-col-header';
+      colHeader.textContent = `Col. ${line.column}`;
+      panel.appendChild(colHeader);
+      lastCol = line.column;
+    }
+    const rowEl = document.createElement('div');
+    rowEl.className = 'cite-verify-line' + (line.isMatch ? ' matched' : '');
+    const ln = document.createElement('span');
+    ln.className = 'cite-verify-ln';
+    ln.textContent = String(line.lineNumber);
+    const txt = document.createElement('span');
+    txt.className = 'cite-verify-text';
+    txt.textContent = line.text;
+    rowEl.appendChild(ln);
+    rowEl.appendChild(txt);
+    panel.appendChild(rowEl);
+  }
+  return panel;
+}
+
+let _reverseBarStatusEl = null;
+let _reverseBarPreviewEl = null;
+
+/**
+ * Show a sleek top-center quick-jump bar for Reverse Citation Lookup (Ctrl+Shift+L).
+ *
+ * @param {(query: string) => void} onSubmit
+ * @param {string} [initialQuery='']
+ */
+export function showReverseLookupBar(onSubmit, initialQuery = '') {
+  const { host, shadow } = getCitationHost();
+
+  const style = document.createElement('style');
+  style.textContent = `
+    .rev-bar {
+      background: #ffffff;
+      border: 1px solid #d1d5db;
+      border-radius: 10px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+      padding: 10px 12px;
+      width: 360px;
+      max-width: calc(100vw - 24px);
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      font-size: 13px;
+      color: #111827;
+      pointer-events: auto;
+    }
+    .rev-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      color: #6b7280;
+    }
+    .rev-close {
+      border: none;
+      background: none;
+      color: #9ca3af;
+      font-size: 16px;
+      cursor: pointer;
+      padding: 0 4px;
+      line-height: 1;
+    }
+    .rev-close:hover { color: #111827; }
+    .rev-row {
+      display: flex;
+      gap: 6px;
+    }
+    .rev-input {
+      flex: 1;
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-family: 'SF Mono', 'Consolas', 'Monaco', monospace;
+      font-size: 13px;
+      color: #111827;
+      outline: none;
+    }
+    .rev-input:focus {
+      border-color: #2563eb;
+      box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
+    }
+    .rev-go {
+      border: none;
+      border-radius: 6px;
+      background: #2563eb;
+      color: #ffffff;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 0 12px;
+      cursor: pointer;
+    }
+    .rev-go:hover { background: #1d4ed8; }
+    .rev-status {
+      margin-top: 6px;
+      font-size: 11px;
+      color: #6b7280;
+      min-height: 14px;
+    }
+    .rev-status.error { color: #b91c1c; }
+    .rev-status.ok { color: #047857; }
+    .cite-verify-panel { display: block; margin-top: 6px; border-top: 1px solid #e5e7eb; padding-top: 6px; font-family: 'SF Mono', Consolas, monospace; font-size: 11px; line-height: 1.45; max-height: 150px; overflow-y: auto; }
+    .cite-verify-col-header { font-size: 10px; font-weight: 600; color: #6b7280; text-transform: uppercase; margin: 2px 0; }
+    .cite-verify-line { display: flex; gap: 8px; padding: 1px 4px; border-radius: 3px; color: #4b5563; }
+    .cite-verify-line.matched { background: #fef9c3; color: #111827; font-weight: 600; }
+    .cite-verify-ln { width: 24px; text-align: right; color: #9ca3af; flex-shrink: 0; }
+    .cite-verify-line.matched .cite-verify-ln { color: #b45309; }
+    .cite-verify-text { flex: 1; word-break: break-word; }
+  `;
+  shadow.appendChild(style);
+
+  const bar = document.createElement('div');
+  bar.className = 'rev-bar';
+  bar.setAttribute('role', 'dialog');
+  bar.setAttribute('aria-label', 'Jump to patent citation');
+
+  const header = document.createElement('div');
+  header.className = 'rev-header';
+  const title = document.createElement('span');
+  title.textContent = 'Jump to citation (Esc to close)';
+  const closeBtn = document.createElement('button');
+  closeBtn.className = 'rev-close';
+  closeBtn.type = 'button';
+  closeBtn.setAttribute('aria-label', 'Close');
+  closeBtn.textContent = '×';
+  closeBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    dismissCitationUI();
+  });
+  header.appendChild(title);
+  header.appendChild(closeBtn);
+
+  const row = document.createElement('div');
+  row.className = 'rev-row';
+  const input = document.createElement('input');
+  input.className = 'rev-input';
+  input.type = 'text';
+  input.value = initialQuery;
+  input.placeholder = 'e.g. 5:12-14, col. 5 ll. 12-14, or [0045]';
+
+  const goBtn = document.createElement('button');
+  goBtn.className = 'rev-go';
+  goBtn.type = 'button';
+  goBtn.textContent = 'Go';
+
+  const trigger = () => {
+    const q = input.value.trim();
+    if (!q) return;
+    onSubmit(q);
+  };
+  goBtn.addEventListener('click', (e) => { e.stopPropagation(); trigger(); });
+
+  input.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      dismissCitationUI();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      trigger();
+    }
+  });
+
+  row.appendChild(input);
+  row.appendChild(goBtn);
+
+  const statusEl = document.createElement('div');
+  statusEl.className = 'rev-status';
+  statusEl.textContent = 'Enter a column:line or paragraph citation.';
+  _reverseBarStatusEl = statusEl;
+
+  const previewHost = document.createElement('div');
+  _reverseBarPreviewEl = previewHost;
+
+  bar.appendChild(header);
+  bar.appendChild(row);
+  bar.appendChild(statusEl);
+  bar.appendChild(previewHost);
+
+  host.style.top = '16px';
+  host.style.left = `${Math.max(12, Math.round((window.innerWidth - 360) / 2))}px`;
+  host.style.width = 'auto';
+  host.style.height = 'auto';
+
+  shadow.appendChild(bar);
+  setTimeout(() => { input.focus(); input.select(); }, 0);
+}
+
+/**
+ * Update the Reverse-Lookup Quick-Jump Bar status & optional context lines preview.
+ */
+export function updateReverseLookupBarStatus(message, kind = 'info', contextLines = null) {
+  if (_reverseBarStatusEl) {
+    _reverseBarStatusEl.className = `rev-status ${kind === 'error' ? 'error' : kind === 'ok' ? 'ok' : ''}`;
+    _reverseBarStatusEl.textContent = message;
+  }
+  if (_reverseBarPreviewEl) {
+    while (_reverseBarPreviewEl.firstChild) {
+      _reverseBarPreviewEl.removeChild(_reverseBarPreviewEl.firstChild);
+    }
+    if (Array.isArray(contextLines) && contextLines.length > 0) {
+      _reverseBarPreviewEl.appendChild(buildVerifyPreviewElement(contextLines, true));
+    }
+  }
+}
 

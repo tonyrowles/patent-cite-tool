@@ -106,12 +106,24 @@ function getEsmConfig({ sourcemap = false } = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Static asset copy
+// Static asset copy (vendors PDF.js directly from node_modules/pdfjs-dist)
 // ---------------------------------------------------------------------------
+
+function copyPdfJsAssets(destLibDir) {
+  fs.mkdirSync(destLibDir, { recursive: true });
+  const distPdf = 'node_modules/pdfjs-dist/build/pdf.min.mjs';
+  const distWorker = 'node_modules/pdfjs-dist/build/pdf.worker.min.mjs';
+  if (fs.existsSync(distPdf) && fs.existsSync(distWorker)) {
+    fs.copyFileSync(distPdf, path.join(destLibDir, 'pdf.mjs'));
+    fs.copyFileSync(distWorker, path.join(destLibDir, 'pdf.worker.mjs'));
+  } else {
+    fs.cpSync('src/lib', destLibDir, { recursive: true });
+  }
+}
 
 function copyStaticAssets() {
   fs.cpSync('src/icons', 'dist/chrome/icons', { recursive: true });
-  fs.cpSync('src/lib', 'dist/chrome/lib', { recursive: true });
+  copyPdfJsAssets('dist/chrome/lib');
 
   // HTML files — ensure output directories exist
   fs.mkdirSync('dist/chrome/offscreen', { recursive: true });
@@ -204,7 +216,7 @@ function getFirefoxEsmConfig({ sourcemap = false } = {}) {
 function copyFirefoxStaticAssets() {
   fs.cpSync('src/icons', 'dist/firefox/icons', { recursive: true });
   // CRITICAL: pdf.mjs + pdf.worker.mjs must be in dist/firefox/lib/ for PDF.js to work
-  fs.cpSync('src/lib', 'dist/firefox/lib', { recursive: true });
+  copyPdfJsAssets('dist/firefox/lib');
 
   // HTML files — ensure output directories exist
   fs.mkdirSync('dist/firefox/popup', { recursive: true });
@@ -264,7 +276,7 @@ async function buildWebapp() {
 
   // Copy static assets
   fs.copyFileSync('webapp/index.html', 'dist/webapp/index.html');
-  fs.cpSync('src/lib', 'dist/webapp/lib', { recursive: true });
+  copyPdfJsAssets('dist/webapp/lib');
 
   const elapsed = Date.now() - start;
   console.log(`Built webapp in ${elapsed}ms`);

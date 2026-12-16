@@ -42,6 +42,12 @@ const QUEUE_TTL_MS = 604800000;            // 7 days in ms (QUEUE-02)
 // ---------------------------------------------------------------------------
 
 let drainingQueue = null;
+let entrySeq = 0;
+const inFlightKeys = new Set();
+
+function getEntryKey(entry) {
+  return entry.id ?? entry.enqueuedAt;
+}
 
 // ---------------------------------------------------------------------------
 // Storage serialization lock (CR-01 fix)
@@ -133,18 +139,30 @@ export async function submitReport(payload) {
   }
 
   // 3. Disk-first enqueue (QUEUE-01) — write BEFORE fetch so the entry survives SW termination.
+  const now = Date.now();
   const entry = {
+    id: `${now}-${++entrySeq}`,
     payload,
     attemptCount: 0,
     nextAttemptAt: 0,      // 0 = immediately eligible for drain
-    enqueuedAt: Date.now(),
+    enqueuedAt: now,
   };
 
-  // Serialized RMW (CR-01) — await the set() before any fetch (Pitfall 6 / Pitfall 1).
-  await _enqueueEntry(entry);
+  // Mark in-flight BEFORE releasing storage lock / yielding so a concurrent
+  // drainQueueOnce() triggered by an incoming message cannot double-send this entry.
+  const key = getEntryKey(entry);
+  inFlightKeys.add(key);
 
-  // 4. Attempt the fetch (via the shared attemptEntry helper).
-  const result = await attemptEntry(entry);
+  let result;
+  try {
+    // Serialized RMW (CR-01) — await the set() before any fetch (Pitfall 6 / Pitfall 1).
+    await _enqueueEntry(entry);
+
+    // 4. Attempt the fetch (via the shared attemptEntry helper).
+    result = await attemptEntry(entry);
+  } finally {
+    inFlightKeys.delete(key);
+  }
 
   if (result.outcome === 'success') {
     return { ok: true, queued: false, fingerprint: result.fingerprint, rateLimited: false, dropped: false };
@@ -269,26 +287,30 @@ async function _enqueueEntry(entry) {
 }
 
 /**
- * Remove an entry from bugReportQueue (serialized RMW, filtered by enqueuedAt identity).
+ * Remove an entry from bugReportQueue (serialized RMW, matched by unique id with
+ * enqueuedAt fallback for legacy persisted entries).
  */
 async function _removeEntryFromQueue(entry) {
+  const targetKey = getEntryKey(entry);
   return withStorageLock(async () => {
     const stored = await chrome.storage.local.get(QUEUE_KEY);
     const raw = stored[QUEUE_KEY];
-    const queue = (Array.isArray(raw) ? raw : []).filter(e => e.enqueuedAt !== entry.enqueuedAt);
+    const queue = (Array.isArray(raw) ? raw : []).filter(e => getEntryKey(e) !== targetKey);
     await chrome.storage.local.set({ [QUEUE_KEY]: queue });
   });
 }
 
 /**
- * Update a modified entry in bugReportQueue (serialized RMW, matched by enqueuedAt).
+ * Update a modified entry in bugReportQueue (serialized RMW, matched by unique id with
+ * enqueuedAt fallback for legacy persisted entries).
  */
 async function _updateEntryInQueue(entry) {
+  const targetKey = getEntryKey(entry);
   return withStorageLock(async () => {
     const stored = await chrome.storage.local.get(QUEUE_KEY);
     const raw = stored[QUEUE_KEY];
     const queue = (Array.isArray(raw) ? raw : []).map(e =>
-      e.enqueuedAt === entry.enqueuedAt ? entry : e
+      getEntryKey(e) === targetKey ? entry : e
     );
     await chrome.storage.local.set({ [QUEUE_KEY]: queue });
   });
@@ -343,14 +365,22 @@ async function _doDrain() {
       await chrome.storage.local.set({ [QUEUE_KEY]: live });
     }
 
-    // Entries whose nextAttemptAt is in the past (D-03 — honor persisted backoff).
-    return live.filter(e => e.nextAttemptAt <= now);
+    // Entries whose nextAttemptAt is in the past (D-03 — honor persisted backoff)
+    // and not currently being sent by an active submitReport() call.
+    return live.filter(e => e.nextAttemptAt <= now && !inFlightKeys.has(getEntryKey(e)));
   });
 
   for (const entry of eligible) {
-    // attemptEntry handles its own serialized read-modify-write (remove on
-    // success/drop, update on retry). Ignore the return value — drain is silent (D-07).
-    await attemptEntry(entry);
+    const key = getEntryKey(entry);
+    if (inFlightKeys.has(key)) continue;
+    inFlightKeys.add(key);
+    try {
+      // attemptEntry handles its own serialized read-modify-write (remove on
+      // success/drop, update on retry). Ignore the return value — drain is silent (D-07).
+      await attemptEntry(entry);
+    } finally {
+      inFlightKeys.delete(key);
+    }
   }
 }
 
@@ -366,4 +396,5 @@ async function _doDrain() {
 export function _resetMutex() {
   drainingQueue = null;
   storageLock = Promise.resolve();
+  inFlightKeys.clear();
 }

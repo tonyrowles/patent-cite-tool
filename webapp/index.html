@@ -224,7 +224,6 @@
       cursor: pointer;
       padding: 4px 0;
       margin-top: 12px;
-      display: block;
       min-height: 44px;
       display: flex;
       align-items: center;
@@ -545,6 +544,148 @@
       color: #2563eb;
       text-decoration: underline;
     }
+
+    /* Mode tabs (Forward / Reverse lookup) */
+    .mode-tabs {
+      display: flex;
+      gap: 6px;
+      padding: 12px 24px 0;
+    }
+    .mode-tab {
+      flex: 1;
+      padding: 7px 10px;
+      font-size: 13px;
+      font-weight: 600;
+      font-family: inherit;
+      color: #475569;
+      background: #f1f5f9;
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .mode-tab.active {
+      background: #1e3a8a;
+      border-color: #1e3a8a;
+      color: #ffffff;
+    }
+
+    /* Local PDF drag-and-drop zone */
+    .pdf-dropzone {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border: 1.5px dashed #cbd5e1;
+      border-radius: 6px;
+      background: #f8fafc;
+      font-size: 12px;
+      color: #475569;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .pdf-dropzone:hover,
+    .pdf-dropzone.dragover {
+      border-color: #2563eb;
+      background: #eff6ff;
+      color: #1e3a8a;
+    }
+    .pdf-dropzone-active {
+      margin-top: 8px;
+      padding: 6px 10px;
+      background: #ecfdf5;
+      border: 1px solid #a7f3d0;
+      border-radius: 6px;
+      font-size: 12px;
+      color: #065f46;
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .pdf-clear-btn {
+      border: none;
+      background: none;
+      color: #065f46;
+      text-decoration: underline;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    /* Claim badge & Verify gutter preview */
+    .claim-badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: #eff6ff;
+      color: #1e40af;
+      border: 1px solid #bfdbfe;
+    }
+    .verify-panel {
+      display: none;
+      margin-top: 8px;
+      padding: 8px 10px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      font-family: 'SF Mono', Consolas, monospace;
+      font-size: 11px;
+      line-height: 1.45;
+      max-height: 190px;
+      overflow-y: auto;
+    }
+    .verify-panel.open { display: block; }
+    .verify-col-header {
+      font-size: 10px;
+      font-weight: 600;
+      color: #64748b;
+      text-transform: uppercase;
+      margin: 4px 0 2px;
+    }
+    .verify-line {
+      display: flex;
+      gap: 8px;
+      padding: 1px 4px;
+      border-radius: 3px;
+      color: #475569;
+    }
+    .verify-line.matched {
+      background: #fef9c3;
+      color: #0f172a;
+      font-weight: 600;
+    }
+    .verify-ln {
+      width: 28px;
+      text-align: right;
+      color: #94a3b8;
+      flex-shrink: 0;
+    }
+    .verify-line.matched .verify-ln { color: #b45309; }
+    .verify-text { flex: 1; word-break: break-word; }
+
+    /* Export toolbar */
+    .export-toolbar {
+      display: none;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 8px 24px 16px;
+    }
+    .export-toolbar #copy-all-btn {
+      margin: 0;
+    }
+    .export-btn {
+      font-size: 13px;
+      font-family: inherit;
+      color: #475569;
+      background: none;
+      border: 1px solid #e2e8f0;
+      border-radius: 4px;
+      padding: 6px 10px;
+      cursor: pointer;
+    }
+    .export-btn:hover {
+      border-color: #2563eb;
+      color: #2563eb;
+    }
   </style>
 </head>
 <body>
@@ -557,24 +698,42 @@
 
     <div class="card">
 
-      <!-- Section 1: Patent input -->
+      <!-- Mode Switcher: Forward vs Reverse Lookup -->
+      <div class="mode-tabs" role="tablist" aria-label="Lookup mode">
+        <button type="button" class="mode-tab active" id="mode-forward-btn" role="tab" aria-selected="true">
+          Passage → Citation
+        </button>
+        <button type="button" class="mode-tab" id="mode-reverse-btn" role="tab" aria-selected="false">
+          Citation → Text (Reverse)
+        </button>
+      </div>
+
+      <!-- Section 1: Patent input + Local PDF dropzone -->
       <section class="card-section" id="patent-input-section">
-        <label class="field-label" for="patent-number">Patent number</label>
+        <label class="field-label" for="patent-number">Patent or publication number</label>
         <input
           type="text"
           id="patent-number"
           name="patent-number"
-          placeholder="e.g. US10123456"
+          placeholder="e.g. US11427642B2, US20230123456A1, EP3123456A1"
           autocomplete="off"
           spellcheck="false"
         >
         <p role="alert" class="field-error" id="patent-field-error" hidden>
-          Published applications (e.g. US20240001234A1) are not supported yet.
-          Enter a granted patent number (e.g. US10123456).
+          Enter a valid US, EP, or WO patent/publication number, or drop a local PDF below.
         </p>
+
+        <div id="pdf-dropzone" class="pdf-dropzone" tabindex="0" role="button" aria-label="Drop a local patent PDF or click to select">
+          Or drop a local patent PDF here (parsed 100% in your browser — never uploaded)
+          <input type="file" id="pdf-file-input" accept="application/pdf,.pdf" hidden>
+        </div>
+        <div id="pdf-dropzone-active" class="pdf-dropzone-active">
+          <span id="pdf-file-label"></span>
+          <button type="button" id="pdf-clear-btn" class="pdf-clear-btn">Clear PDF</button>
+        </div>
       </section>
 
-      <!-- Section 2: Passage rows + add affordance -->
+      <!-- Section 2a: Forward mode passage rows -->
       <section class="card-section" id="passages-section">
         <div id="passage-rows">
           <div class="passage-row" id="passage-row-1">
@@ -595,6 +754,19 @@
         </button>
       </section>
 
+      <!-- Section 2b: Reverse mode citation input -->
+      <section class="card-section" id="reverse-section" hidden>
+        <label class="field-label" for="reverse-query">Citation to inspect</label>
+        <input
+          type="text"
+          id="reverse-query"
+          name="reverse-query"
+          placeholder="e.g. 5:12-14, Col. 5, ll. 12–14, 3:60-4:5, or [0045]"
+          autocomplete="off"
+          spellcheck="false"
+        >
+      </section>
+
       <!-- Section 3: Submit -->
       <div class="card-action">
         <button type="submit" id="cite-btn">Get citation</button>
@@ -603,11 +775,15 @@
       <!-- Section 4: Status / results area (empty on load; content injected by app.js) -->
       <section id="results-area" aria-live="polite" aria-atomic="false"></section>
 
-      <!-- Copy-all button (shown by app.js when ≥2 batch results) -->
-      <button type="button" id="copy-all-btn" aria-label="Copy all citations">
-        Copy all citations
+      <!-- Export & Copy-all toolbar -->
+      <div class="export-toolbar" id="export-toolbar">
+        <button type="button" id="copy-all-btn" aria-label="Copy all citations">
+          Copy all citations
+        </button>
         <span class="sr-only" id="copy-all-announce" aria-live="polite"></span>
-      </button>
+        <button type="button" class="export-btn" id="export-md-btn">Copy Markdown chart</button>
+        <button type="button" class="export-btn" id="export-tsv-btn">Copy TSV</button>
+      </div>
 
       <!-- Section 5: Options strip -->
       <section class="card-section options-strip" id="options-strip">
@@ -615,11 +791,17 @@
         <!-- Citation format toggle (FMT-01) -->
         <div>
           <p class="setting-label" id="citation-format-label">Citation format</p>
-          <p class="setting-description">Short form is the default.</p>
+          <p class="setting-description">Choose a citation preset or custom template.</p>
           <select id="citation-format" aria-labelledby="citation-format-label">
             <option value="short">Short (4:15-22)</option>
             <option value="long">Long (Col. 4, ll. 15-22)</option>
+            <option value="bluebook">Bluebook (U.S. Pat. No. 11,427,642, col. 4, ll. 15–22)</option>
+            <option value="inventor">First Inventor (Smith, col. 4, ll. 15–22)</option>
+            <option value="ptab">PTAB / Exhibit ('642 patent, 4:15–22)</option>
+            <option value="custom">Custom template…</option>
           </select>
+          <input type="text" id="custom-template" placeholder="{inventor}, {longColLine}" style="margin-top:8px;display:none;">
+          <input type="text" id="exhibit-number" placeholder="Optional Exhibit # (e.g. 1001)" style="margin-top:8px;display:none;">
         </div>
 
         <!-- Patent-number prefix toggle (FMT-02) -->
@@ -627,7 +809,12 @@
           <input type="checkbox" id="include-patent-number">
           <label for="include-patent-number">Include patent number</label>
         </div>
-        <p class="checkbox-description">Prefix citation with patent number (e.g. US10123456 4:15-22).</p>
+        <p class="checkbox-description">For Short/Long formats, prefix citation with patent number (e.g. US10123456 4:15-22).</p>
+
+        <div class="checkbox-row">
+          <input type="checkbox" id="include-claim-number">
+          <label for="include-claim-number">Prefix claim number when citing claims</label>
+        </div>
 
       </section>
 

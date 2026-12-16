@@ -105,6 +105,151 @@ export function buildConcat(positionMap) {
 }
 
 /**
+ * WeakMap cache for immutable precomputed SearchIndex instances keyed by positionMap.
+ * Includes a lightweight fingerprint check (length + first/last entry text) so
+ * callers/tests that mutate a positionMap array in-place never see stale indices.
+ */
+const _searchIndexCache = new WeakMap();
+
+/**
+ * Build (or return cached) precomputed SearchIndex for a PositionMap.
+ * Computing concat + whitespace-stripped views once per PositionMap eliminates
+ * repeated O(N) normalization and character scanning on every selection.
+ *
+ * @param {Array} positionMap
+ * @returns {{ concat: string, boundaries: Array, changedRanges: Array, concatStripped: string, concatStrippedLower: string, strippedToOriginal: number[] }}
+ */
+export function createSearchIndex(positionMap) {
+  if (!Array.isArray(positionMap) || positionMap.length === 0) {
+    return {
+      concat: '',
+      boundaries: [],
+      changedRanges: [],
+      concatStripped: '',
+      concatStrippedLower: '',
+      strippedToOriginal: [],
+    };
+  }
+
+  const len = positionMap.length;
+  const firstText = positionMap[0]?.text ?? '';
+  const lastText = positionMap[len - 1]?.text ?? '';
+  const cached = _searchIndexCache.get(positionMap);
+  if (cached && cached.len === len && cached.firstText === firstText && cached.lastText === lastText) {
+    return cached.index;
+  }
+
+  const { concat, boundaries, changedRanges } = buildConcat(positionMap);
+  const concatStrippedChars = [];
+  const strippedToOriginal = [];
+  for (let i = 0; i < concat.length; i++) {
+    if (!/\s/.test(concat[i])) {
+      strippedToOriginal.push(i);
+      concatStrippedChars.push(concat[i]);
+    }
+  }
+  const concatStripped = concatStrippedChars.join('');
+  const concatStrippedLower = concatStripped.toLowerCase();
+
+  const index = {
+    concat,
+    boundaries,
+    changedRanges,
+    concatStripped,
+    concatStrippedLower,
+    strippedToOriginal,
+  };
+  _searchIndexCache.set(positionMap, { len, firstText, lastText, index });
+  return index;
+}
+
+/**
+ * Annotate claim numbers on a PositionMap (pure — returns a Map of entry index -> claimNumber
+ * without mutating the input positionMap, so cached v6 records work with zero schema changes).
+ *
+ * Detects monotonic claim headers ("1. A method...", "15. The apparatus...") within
+ * entries tagged section === 'claims'.
+ *
+ * @param {Array} positionMap
+ * @returns {Map<number, number>} Map from positionMap index to claim number.
+ */
+export function annotateClaimNumbers(positionMap) {
+  const claimByIdx = new Map();
+  if (!Array.isArray(positionMap) || positionMap.length === 0) return claimByIdx;
+
+  let currentClaim = null;
+  for (let i = 0; i < positionMap.length; i++) {
+    const entry = positionMap[i];
+    if (entry.section !== 'claims') continue;
+
+    const trimmed = (entry.text || '').trim();
+    const m = trimmed.match(/^(\d{1,3})\.\s+\S/);
+    if (m) {
+      const num = parseInt(m[1], 10);
+      // Accept claim 1 at the start, or monotonically increasing claim numbers
+      // (allowing small gaps for canceled claims, e.g., 1 -> 2 or 3 -> 5, max +20).
+      if (
+        (currentClaim === null && num >= 1 && num <= 5) ||
+        (currentClaim !== null && num > currentClaim && num <= currentClaim + 20)
+      ) {
+        currentClaim = num;
+      }
+    }
+    if (currentClaim !== null) {
+      claimByIdx.set(i, currentClaim);
+    }
+  }
+  return claimByIdx;
+}
+
+/**
+ * Extract line-numbered surrounding context lines for inline verification preview.
+ *
+ * @param {Array} positionMap
+ * @param {object} startEntry
+ * @param {object} endEntry
+ * @param {number} [radius=2] - Number of context lines before and after the match.
+ * @returns {Array<{ column: number, lineNumber: number, text: string, isMatch: boolean }>}
+ */
+export function getContextLines(positionMap, startEntry, endEntry, radius = 2) {
+  if (!Array.isArray(positionMap) || positionMap.length === 0 || !startEntry || !endEntry) {
+    return [];
+  }
+
+  let startIdx = positionMap.indexOf(startEntry);
+  if (startIdx === -1) {
+    startIdx = positionMap.findIndex(
+      e => e.column === startEntry.column && e.lineNumber === startEntry.lineNumber
+    );
+  }
+  let endIdx = positionMap.indexOf(endEntry);
+  if (endIdx === -1) {
+    endIdx = positionMap.findIndex(
+      e => e.column === endEntry.column && e.lineNumber === endEntry.lineNumber
+    );
+  }
+  if (startIdx === -1 || endIdx === -1) return [];
+  if (endIdx < startIdx) [startIdx, endIdx] = [endIdx, startIdx];
+
+  const from = Math.max(0, startIdx - radius);
+  const to = Math.min(positionMap.length - 1, endIdx + radius);
+  // Cap displayed match span to keep the verification card compact (first 8 + context)
+  const cappedTo = Math.min(to, startIdx + 8 + radius);
+
+  const lines = [];
+  for (let i = from; i <= cappedTo; i++) {
+    const e = positionMap[i];
+    lines.push({
+      column: e.column,
+      lineNumber: e.lineNumber,
+      text: e.text,
+      isMatch: i >= startIdx && i <= endIdx,
+    });
+  }
+  return lines;
+}
+
+/**
  * Find all occurrences of needle in haystack.
  * @returns {number[]} Array of start positions.
  */
@@ -184,28 +329,40 @@ export function pickBestByContext(positions, matchLen, concat, contextBefore, co
  * Handles PDF text item boundary issues: spaces inside words, spaces
  * before punctuation, missing spaces, etc.
  */
-export function whitespaceStrippedMatch(normalized, concat, boundaries, positionMap, contextBefore, contextAfter) {
+export function whitespaceStrippedMatch(normalized, concat, boundaries, positionMap, contextBefore, contextAfter, prebuiltIndex = null) {
   const selStripped = normalized.replace(/\s/g, '');
   if (selStripped.length < 2) return null;
 
-  // Build stripped concat with position mapping back to original
-  const concatStripped = [];
-  const strippedToOriginal = []; // strippedToOriginal[i] = original index
-  for (let i = 0; i < concat.length; i++) {
-    if (!/\s/.test(concat[i])) {
-      strippedToOriginal.push(i);
-      concatStripped.push(concat[i]);
+  let concatStrippedStr;
+  let concatStrippedLower;
+  let strippedToOriginal;
+
+  if (prebuiltIndex && prebuiltIndex.concat === concat) {
+    concatStrippedStr = prebuiltIndex.concatStripped;
+    concatStrippedLower = prebuiltIndex.concatStrippedLower;
+    strippedToOriginal = prebuiltIndex.strippedToOriginal;
+  } else {
+    // Build stripped concat with position mapping back to original
+    const concatStripped = [];
+    strippedToOriginal = []; // strippedToOriginal[i] = original index
+    for (let i = 0; i < concat.length; i++) {
+      if (!/\s/.test(concat[i])) {
+        strippedToOriginal.push(i);
+        concatStripped.push(concat[i]);
+      }
     }
+    concatStrippedStr = concatStripped.join('');
+    concatStrippedLower = concatStrippedStr.toLowerCase();
   }
-  const concatStrippedStr = concatStripped.join('');
 
   // Try exact match in stripped space — find all occurrences for disambiguation
+  let matchedLen = selStripped.length;
   let allIdx = findAllOccurrences(concatStrippedStr, selStripped);
   let confidence = 0.99;
 
   // Try case-insensitive if exact fails
   if (allIdx.length === 0) {
-    allIdx = findAllOccurrences(concatStrippedStr.toLowerCase(), selStripped.toLowerCase());
+    allIdx = findAllOccurrences(concatStrippedLower, selStripped.toLowerCase());
     confidence = 0.98;
   }
 
@@ -214,10 +371,15 @@ export function whitespaceStrippedMatch(normalized, concat, boundaries, position
     const trimmed = selStripped.replace(/^[.,;:!?]+/, '').replace(/[.,;:!?]+$/, '');
     if (trimmed.length >= 2 && trimmed !== selStripped) {
       allIdx = findAllOccurrences(concatStrippedStr, trimmed);
-      confidence = 0.98;
-      if (allIdx.length === 0) {
-        allIdx = findAllOccurrences(concatStrippedStr.toLowerCase(), trimmed.toLowerCase());
-        confidence = 0.97;
+      if (allIdx.length > 0) {
+        matchedLen = trimmed.length;
+        confidence = 0.98;
+      } else {
+        allIdx = findAllOccurrences(concatStrippedLower, trimmed.toLowerCase());
+        if (allIdx.length > 0) {
+          matchedLen = trimmed.length;
+          confidence = 0.97;
+        }
       }
     }
   }
@@ -230,7 +392,7 @@ export function whitespaceStrippedMatch(normalized, concat, boundaries, position
     } else {
       // Map each stripped position to original concat space, then score by context
       const origPositions = allIdx.map(si => strippedToOriginal[si]);
-      const origLen = strippedToOriginal[allIdx[0] + selStripped.length - 1] + 1 - strippedToOriginal[allIdx[0]];
+      const origLen = strippedToOriginal[allIdx[0] + matchedLen - 1] + 1 - strippedToOriginal[allIdx[0]];
       const bestOrig = pickBestByContext(origPositions, origLen, concat, contextBefore, contextAfter);
       idx = allIdx[origPositions.indexOf(bestOrig)];
     }
@@ -275,7 +437,7 @@ export function whitespaceStrippedMatch(normalized, concat, boundaries, position
 
   // Map stripped match positions back to original concat positions
   const origStart = strippedToOriginal[idx];
-  const origEnd = strippedToOriginal[idx + selStripped.length - 1] + 1;
+  const origEnd = strippedToOriginal[idx + matchedLen - 1] + 1;
 
   return resolveMatch(origStart, origEnd, boundaries, positionMap, confidence);
 }
@@ -291,7 +453,7 @@ export function whitespaceStrippedMatch(normalized, concat, boundaries, position
  * Uses whitespace-stripped matching for each bookend to handle PDF text
  * boundary issues.
  */
-export function bookendMatch(normalized, concat, boundaries, positionMap) {
+export function bookendMatch(normalized, concat, boundaries, positionMap, prebuiltIndex = null) {
   // Use 50 chars from start and end (in stripped space)
   const BOOKEND_LEN = 50;
   const selStripped = normalized.replace(/\s/g, '');
@@ -300,17 +462,26 @@ export function bookendMatch(normalized, concat, boundaries, positionMap) {
   const prefix = selStripped.substring(0, BOOKEND_LEN);
   const suffix = selStripped.substring(selStripped.length - BOOKEND_LEN);
 
-  // Build stripped concat with position mapping (same as whitespaceStrippedMatch)
-  const strippedToOriginal = [];
-  const concatStrippedChars = [];
-  for (let i = 0; i < concat.length; i++) {
-    if (!/\s/.test(concat[i])) {
-      strippedToOriginal.push(i);
-      concatStrippedChars.push(concat[i]);
+  let strippedToOriginal;
+  let concatStripped;
+  let concatStrippedLower;
+  if (prebuiltIndex && prebuiltIndex.concat === concat) {
+    strippedToOriginal = prebuiltIndex.strippedToOriginal;
+    concatStripped = prebuiltIndex.concatStripped;
+    concatStrippedLower = prebuiltIndex.concatStrippedLower;
+  } else {
+    // Build stripped concat with position mapping (same as whitespaceStrippedMatch)
+    strippedToOriginal = [];
+    const concatStrippedChars = [];
+    for (let i = 0; i < concat.length; i++) {
+      if (!/\s/.test(concat[i])) {
+        strippedToOriginal.push(i);
+        concatStrippedChars.push(concat[i]);
+      }
     }
+    concatStripped = concatStrippedChars.join('');
+    concatStrippedLower = concatStripped.toLowerCase();
   }
-  const concatStripped = concatStrippedChars.join('');
-  const concatStrippedLower = concatStripped.toLowerCase();
   const prefixLower = prefix.toLowerCase();
   const suffixLower = suffix.toLowerCase();
 
@@ -359,11 +530,63 @@ export function bookendMatch(normalized, concat, boundaries, positionMap) {
 }
 
 /**
+ * Binary search helper to find the boundary entry covering a start offset
+ * (b.charStart <= pos && b.charEnd > pos). Falls back to linear scan if
+ * boundaries are not strictly monotonic (e.g. synthetic remapped boundaries).
+ */
+function findStartBoundary(boundaries, pos) {
+  let lo = 0;
+  let hi = boundaries.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const b = boundaries[mid];
+    if (pos < b.charStart) {
+      hi = mid - 1;
+    } else if (pos >= b.charEnd) {
+      lo = mid + 1;
+    } else {
+      // Walk left to return the FIRST matching boundary (parity with Array.prototype.find)
+      let first = mid;
+      while (first > 0 && boundaries[first - 1].charStart <= pos && boundaries[first - 1].charEnd > pos) {
+        first--;
+      }
+      return boundaries[first];
+    }
+  }
+  return boundaries.find(b => b.charStart <= pos && b.charEnd > pos);
+}
+
+/**
+ * Binary search helper to find the boundary entry covering an exclusive end offset
+ * (b.charStart < pos && b.charEnd >= pos). Falls back to linear scan if needed.
+ */
+function findEndBoundary(boundaries, pos) {
+  let lo = 0;
+  let hi = boundaries.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const b = boundaries[mid];
+    if (pos <= b.charStart) {
+      hi = mid - 1;
+    } else if (pos > b.charEnd) {
+      lo = mid + 1;
+    } else {
+      let first = mid;
+      while (first > 0 && boundaries[first - 1].charStart < pos && boundaries[first - 1].charEnd >= pos) {
+        first--;
+      }
+      return boundaries[first];
+    }
+  }
+  return boundaries.find(b => b.charStart < pos && b.charEnd >= pos);
+}
+
+/**
  * Map character-level match back to PositionMap entries.
  */
 export function resolveMatch(matchStart, matchEnd, boundaries, positionMap, confidence) {
-  const startBoundary = boundaries.find(b => b.charStart <= matchStart && b.charEnd > matchStart);
-  const endBoundary = boundaries.find(b => b.charStart < matchEnd && b.charEnd >= matchEnd);
+  const startBoundary = findStartBoundary(boundaries, matchStart);
+  const endBoundary = findEndBoundary(boundaries, matchEnd);
 
   if (!startBoundary || !endBoundary) return null;
 
@@ -401,10 +624,14 @@ export function formatCitation(startEntry, endEntry) {
  *
  * Capped at needle length <= 100 to prevent hanging on long selections.
  * For longer selections, exact match is required (fuzzy skipped).
+ *
+ * Uses exact pigeonhole piece-filtering (zero false negatives) + banded
+ * two-row DP with early cutoff to achieve identical results to brute-force
+ * sliding window search in a tiny fraction of the time.
  */
 export function fuzzySubstringMatch(needle, haystack) {
   const n = needle.length;
-  if (n === 0 || n > 100) return null;
+  if (n === 0 || n > 100 || haystack.length === 0) return null;
   const maxDistance = Math.floor(n * 0.2);
 
   let bestSimilarity = 0;
@@ -413,17 +640,115 @@ export function fuzzySubstringMatch(needle, haystack) {
 
   const windowMin = Math.max(1, n - maxDistance);
   const windowMax = n + maxDistance;
+  if (haystack.length < windowMin) return null;
+
+  // Any match with similarity >= 0.80 must have edit distance <= maxPossibleDist
+  // because similarity = 1 - distance / max(n, windowSize) >= 0.80
+  // => distance <= 0.2 * windowMax.
+  const maxPossibleDist = Math.floor(0.2 * windowMax + 1e-9);
+
+  // Pigeonhole principle: partition needle into (maxPossibleDist + 1) disjoint pieces.
+  // Any candidate within edit distance <= maxPossibleDist MUST contain at least one
+  // piece verbatim at an offset shifted by at most maxPossibleDist.
+  const numPieces = maxPossibleDist + 1;
+  const candidateStarts = new Uint8Array(haystack.length);
+  let hasAnyCandidate = false;
+
+  if (numPieces <= n) {
+    const baseLen = Math.floor(n / numPieces);
+    const extra = n % numPieces;
+    let pStart = 0;
+    for (let p = 0; p < numPieces; p++) {
+      const pLen = baseLen + (p < extra ? 1 : 0);
+      const piece = needle.substring(pStart, pStart + pLen);
+      let hit = haystack.indexOf(piece);
+      while (hit !== -1) {
+        const lo = Math.max(0, hit - pStart - maxPossibleDist);
+        const hi = Math.min(haystack.length - windowMin, hit - pStart + maxPossibleDist);
+        for (let s = lo; s <= hi; s++) {
+          candidateStarts[s] = 1;
+        }
+        hasAnyCandidate = true;
+        hit = haystack.indexOf(piece, hit + 1);
+      }
+      pStart += pLen;
+    }
+    if (!hasAnyCandidate) return null;
+  } else {
+    candidateStarts.fill(1, 0, haystack.length - windowMin + 1);
+  }
+
+  // Exact O(|haystack|) multiset lower-bound filter:
+  // Every window haystack[start .. start + windowSize) is a prefix of the super-window
+  // S = haystack[start .. min(len, start + windowMax)). Therefore any needle character
+  // missing from S is missing from every candidate starting at `start`, giving a
+  // zero-false-negative lower bound on edit distance that eliminates repetitive-text
+  // false positives where common 4-grams defeat pigeonhole filtering alone.
+  const needleFreq = new Int32Array(129);
+  for (let i = 0; i < n; i++) {
+    const code = needle.charCodeAt(i);
+    needleFreq[code < 128 ? code : 128]++;
+  }
+  const winFreq = new Int32Array(129);
+  let missing = n;
+  const initEnd = Math.min(haystack.length, windowMax);
+  for (let i = 0; i < initEnd; i++) {
+    const code = haystack.charCodeAt(i);
+    const b = code < 128 ? code : 128;
+    if (winFreq[b] < needleFreq[b]) missing--;
+    winFreq[b]++;
+  }
+  const maxStartOverall = haystack.length - windowMin;
+  let survivingCandidates = 0;
+  for (let s = 0; s <= maxStartOverall; s++) {
+    if (missing > maxPossibleDist) {
+      candidateStarts[s] = 0;
+    } else if (candidateStarts[s]) {
+      survivingCandidates++;
+    }
+    // Slide super-window forward by 1
+    const outCode = haystack.charCodeAt(s);
+    const outB = outCode < 128 ? outCode : 128;
+    winFreq[outB]--;
+    if (winFreq[outB] < needleFreq[outB]) missing++;
+
+    const inPos = s + windowMax;
+    if (inPos < haystack.length) {
+      const inCode = haystack.charCodeAt(inPos);
+      const inB = inCode < 128 ? inCode : 128;
+      if (winFreq[inB] < needleFreq[inB]) missing--;
+      winFreq[inB]++;
+    }
+  }
+  if (survivingCandidates === 0) return null;
+
+  // Reusable DP rows to eliminate per-window allocations
+  let prevRow = new Int32Array(windowMax + 1);
+  let currRow = new Int32Array(windowMax + 1);
 
   for (let windowSize = windowMin; windowSize <= windowMax; windowSize++) {
-    for (let start = 0; start <= haystack.length - windowSize; start++) {
-      const candidate = haystack.substring(start, start + windowSize);
-      const distance = levenshtein(needle, candidate);
-      const similarity = 1 - distance / Math.max(n, windowSize);
+    const maxStart = haystack.length - windowSize;
+    if (maxStart < 0) break;
+    const denom = Math.max(n, windowSize);
 
+    for (let start = 0; start <= maxStart; start++) {
+      if (!candidateStarts[start]) continue;
+
+      // Upper bound on distance needed to beat current best AND satisfy >= 0.80
+      const minSimNeeded = bestSimilarity >= 0.80 ? bestSimilarity : 0.80;
+      const distCap = Math.floor((1 - minSimNeeded) * denom + 1e-9);
+
+      const distance = levenshteinBounded(needle, haystack, start, windowSize, distCap, prevRow, currRow);
+      if (distance > distCap) continue;
+
+      const similarity = 1 - distance / denom;
       if (similarity > bestSimilarity) {
         bestSimilarity = similarity;
         bestStart = start;
         bestEnd = start + windowSize;
+        if (bestSimilarity === 1) {
+          return { start: bestStart, end: bestEnd, similarity: 1 };
+        }
       }
     }
   }
@@ -435,21 +760,82 @@ export function fuzzySubstringMatch(needle, haystack) {
 }
 
 /**
- * Levenshtein edit distance.
+ * Banded two-row Levenshtein distance between `a` and `b.slice(bOffset, bOffset + bLen)`.
+ * Returns `maxDist + 1` early if the true distance exceeds `maxDist`.
+ */
+function levenshteinBounded(a, b, bOffset, bLen, maxDist, prevRow, currRow) {
+  const m = a.length;
+  if (Math.abs(m - bLen) > maxDist) return maxDist + 1;
+
+  for (let j = 0; j <= bLen; j++) prevRow[j] = j;
+
+  for (let i = 1; i <= m; i++) {
+    const aChar = a.charCodeAt(i - 1);
+    const jMin = Math.max(1, i - maxDist);
+    const jMax = Math.min(bLen, i + maxDist);
+
+    currRow[0] = i;
+    if (jMin > 1) currRow[jMin - 1] = maxDist + 1;
+    let rowMin = currRow[0];
+
+    for (let j = jMin; j <= jMax; j++) {
+      const cost = aChar === b.charCodeAt(bOffset + j - 1) ? 0 : 1;
+      const del = prevRow[j] + 1;
+      const ins = currRow[j - 1] + 1;
+      const sub = prevRow[j - 1] + cost;
+      const val = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub);
+      currRow[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (jMax < bLen) currRow[jMax + 1] = maxDist + 1;
+
+    if (rowMin > maxDist) return maxDist + 1;
+
+    // Swap rows
+    const tmp = prevRow;
+    prevRow = currRow;
+    currRow = tmp;
+  }
+
+  return prevRow[bLen];
+}
+
+/**
+ * Levenshtein edit distance (O(min(m, n)) space using flat Int32Array rows).
  */
 export function levenshtein(a, b) {
-  const m = a.length;
-  const n = b.length;
-  const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
-  for (let i = 0; i <= m; i++) dp[i][0] = i;
-  for (let j = 0; j <= n; j++) dp[0][j] = j;
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
-    }
+  if (a === b) return 0;
+  let m = a.length;
+  let n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+
+  // Ensure b is the shorter string for minimal working memory
+  if (n > m) {
+    const tmpStr = a; a = b; b = tmpStr;
+    const tmpLen = m; m = n; n = tmpLen;
   }
-  return dp[m][n];
+
+  let prev = new Int32Array(n + 1);
+  let curr = new Int32Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+
+  for (let i = 1; i <= m; i++) {
+    const aChar = a.charCodeAt(i - 1);
+    curr[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const cost = aChar === b.charCodeAt(j - 1) ? 0 : 1;
+      const del = prev[j] + 1;
+      const ins = curr[j - 1] + 1;
+      const sub = prev[j - 1] + cost;
+      curr[j] = del < ins ? (del < sub ? del : sub) : (ins < sub ? ins : sub);
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+
+  return prev[n];
 }
 
 /**
@@ -457,7 +843,7 @@ export function levenshtein(a, b) {
  * in USPTO patent PDF concat text. Space-anchored to avoid stripping patent numbers,
  * chemical quantities, and sequence identifiers.
  */
-const GUTTER_VALUES = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65];
+const GUTTER_NUMBER_RE = /(?:^| )(?:5|10|15|20|25|30|35|40|45|50|55|60|65)(?= |$)/g;
 
 /**
  * Strip stray gutter line numbers from a concat string.
@@ -478,61 +864,52 @@ const GUTTER_VALUES = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65];
  *   changed:       true if any characters were removed.
  */
 export function stripGutterNumbers(concat) {
-  // Mark each position as surviving (1) or stripped (0)
+  // Single-pass scan for space-isolated gutter numbers
   const survive = new Uint8Array(concat.length).fill(1);
-
-  for (const n of GUTTER_VALUES) {
-    const numStr = String(n);
-    const len = numStr.length;
-    for (let pos = 0; pos <= concat.length - len; pos++) {
-      if (concat.substring(pos, pos + len) === numStr) {
-        const before = pos === 0 || concat[pos - 1] === ' ';
-        const after = pos + len === concat.length || concat[pos + len] === ' ';
-        if (before && after) {
-          // Strip the gutter number characters (but not the surrounding spaces)
-          for (let k = pos; k < pos + len; k++) survive[k] = 0;
-        }
-      }
-    }
+  let anyStripped = false;
+  GUTTER_NUMBER_RE.lastIndex = 0;
+  let match;
+  while ((match = GUTTER_NUMBER_RE.exec(concat)) !== null) {
+    const startsWithSpace = match[0][0] === ' ';
+    const numStart = match.index + (startsWithSpace ? 1 : 0);
+    const numEnd = match.index + match[0].length;
+    for (let k = numStart; k < numEnd; k++) survive[k] = 0;
+    anyStripped = true;
   }
 
-  // Build initial stripped string and offset map from survive mask
-  const preCollapseToOrig = [];
-  let preCollapse = '';
-  for (let i = 0; i < concat.length; i++) {
-    if (survive[i]) {
-      preCollapseToOrig.push(i);
-      preCollapse += concat[i];
-    }
+  // Fast path: nothing matched and no leading/trailing/double spaces to collapse
+  if (!anyStripped && !concat.startsWith(' ') && !concat.endsWith(' ') && !concat.includes('  ')) {
+    const strippedToOrig = new Array(concat.length);
+    for (let i = 0; i < concat.length; i++) strippedToOrig[i] = i;
+    return { stripped: concat, strippedToOrig, changed: false };
   }
 
-  // Collapse double-spaces and trim, then rebuild offset array (approach 2: rebuild after collapse)
-  // Walk preCollapse, skip extra spaces, and build the final stripped string + strippedToOrig
+  // Collapse double-spaces and trim directly from survive mask in one pass
   const strippedToOrig = [];
-  let stripped = '';
+  const strippedChars = [];
   let prevWasSpace = false;
-  for (let i = 0; i < preCollapse.length; i++) {
-    const ch = preCollapse[i];
+  for (let i = 0; i < concat.length; i++) {
+    if (!survive[i]) continue;
+    const ch = concat[i];
     if (ch === ' ') {
-      if (!prevWasSpace && stripped.length > 0) {
-        // Keep this space only if we are not at the start and not doubling up
-        strippedToOrig.push(preCollapseToOrig[i]);
-        stripped += ch;
+      if (!prevWasSpace && strippedChars.length > 0) {
+        strippedToOrig.push(i);
+        strippedChars.push(ch);
         prevWasSpace = true;
       }
-      // Skip extra spaces (prevWasSpace already true, or at start of string)
     } else {
-      strippedToOrig.push(preCollapseToOrig[i]);
-      stripped += ch;
+      strippedToOrig.push(i);
+      strippedChars.push(ch);
       prevWasSpace = false;
     }
   }
   // Trim trailing space if any
-  if (stripped.endsWith(' ')) {
-    stripped = stripped.slice(0, -1);
+  if (strippedChars.length > 0 && strippedChars[strippedChars.length - 1] === ' ') {
+    strippedChars.pop();
     strippedToOrig.pop();
   }
 
+  const stripped = strippedChars.join('');
   const changed = stripped !== concat;
   return { stripped, strippedToOrig, changed };
 }
@@ -663,10 +1040,10 @@ export function matchAndCite(selectedText, positionMap, contextBefore = '', cont
   // correct HTML-selected text after both go through the same transformation.
   const { text: ocrNormalized, changed: selChanged } = normalizeOcr(normalized);
 
-  // changedRanges is available for future penalty refinement (e.g., overlap-based
-  // precision when selChanged is true). Currently unused because selChanged alone
-  // is the necessary and sufficient penalty condition.
-  const { concat, boundaries } = buildConcat(positionMap);
+  // Use cached precomputed SearchIndex so repeated lookups on the same
+  // PositionMap avoid re-normalizing and re-stripping the entire patent text.
+  const searchIndex = createSearchIndex(positionMap);
+  const { concat, boundaries } = searchIndex;
 
   // Determine whether the OCR confidence penalty should apply.
   // The penalty fires when the SELECTION contained OCR-confused characters
@@ -696,14 +1073,14 @@ export function matchAndCite(selectedText, positionMap, contextBefore = '', cont
   // causing spaces inside words ("nucle otide") or before punctuation
   // ("herein , the"). Strip all whitespace from both sides and match,
   // then map back to the original concat positions.
-  const strippedResult = whitespaceStrippedMatch(ocrNormalized, concat, boundaries, positionMap, contextBefore, contextAfter);
+  const strippedResult = whitespaceStrippedMatch(ocrNormalized, concat, boundaries, positionMap, contextBefore, contextAfter, searchIndex);
   if (strippedResult) return applyPenaltyIfNeeded(strippedResult);
 
   // Bookend match: for longer selections where the middle may differ between
   // HTML and PDF (running headers leaking in, text differences, etc.), match
   // the beginning and end of the selection separately and cite from start to end.
   if (ocrNormalized.length > 60) {
-    const bookendResult = bookendMatch(ocrNormalized, concat, boundaries, positionMap);
+    const bookendResult = bookendMatch(ocrNormalized, concat, boundaries, positionMap, searchIndex);
     if (bookendResult) return applyPenaltyIfNeeded(bookendResult);
   }
 

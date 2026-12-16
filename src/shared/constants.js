@@ -53,3 +53,11 @@ export const REPORT_CATEGORIES = Object.freeze([
 ]);
 
 export const WORKER_REPORT_URL = 'https://pct.tonyrowles.com/report';
+
+// Extended message types (separate from MSG to preserve legacy 18-key MSG contract).
+export const EXT_MSG = Object.freeze({
+  REVERSE_LOOKUP: 'reverse-lookup',
+  REVERSE_LOOKUP_RESULT: 'reverse-lookup-result',
+  OPEN_REVERSE_LOOKUP: 'open-reverse-lookup',
+  GET_TAB_STATUS: 'get-tab-status',
+});

@@ -6,12 +6,17 @@
  * Extracts patent info from the URL and finds the PDF download link in the DOM.
  */
 
-import { MSG, PATENT_TYPE } from '../shared/constants.js';
-import { extractPatentInfo } from './patent-info.js';
+import { MSG, EXT_MSG, PATENT_TYPE } from '../shared/constants.js';
+import { extractPatentInfo, extractPatentMetadata } from './patent-info.js';
 import { findParagraphCitation } from './paragraph-finder.js';
+import { formatStyledCitation } from '../shared/citation-formatter.js';
+import { parseCitationQuery } from '../shared/reverse-lookup.js';
+import { addToBasket, BASKET_STORAGE_KEY } from '../shared/citation-basket.js';
+import { jumpToParagraphInDom, jumpToTextInDom } from './reverse-locator.js';
 import {
   showFloatingButton, showCitationPopup, showErrorPopup,
   showLoadingIndicator, showSuccessToast, showFailureToast,
+  showReverseLookupBar, updateReverseLookupBarStatus,
   dismissCitationUI
 } from './citation-ui.js';
 import { installErrorBuffer } from './report-dialog.js';
@@ -105,24 +110,29 @@ function waitForPdfLink(timeoutMs = 10000) {
     }
 
     let resolved = false;
+    let timerId = null;
 
     const observer = new MutationObserver(() => {
       if (resolved) return;
       const link = findPdfLink();
       if (link) {
         resolved = true;
+        if (timerId !== null) clearTimeout(timerId);
         observer.disconnect();
         resolve(link);
       }
     });
 
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-    });
+    const observeTarget = document.body || document.documentElement;
+    if (observeTarget) {
+      observer.observe(observeTarget, {
+        childList: true,
+        subtree: true,
+      });
+    }
 
     // Timeout -- disconnect observer and resolve with null
-    setTimeout(() => {
+    timerId = setTimeout(() => {
       if (!resolved) {
         resolved = true;
         observer.disconnect();
@@ -132,15 +142,28 @@ function waitForPdfLink(timeoutMs = 10000) {
   });
 }
 
+let initializedPatentId = null;
+let initGeneration = 0;
+
 /**
  * Initialize: extract patent info, find PDF link, notify service worker.
+ * Safe to re-invoke on SPA navigations; ignores stale in-flight runs.
  */
 async function init() {
   const patentInfo = extractPatentInfo();
-  if (!patentInfo) return; // Not a valid US patent page
+  if (!patentInfo) {
+    initializedPatentId = null;
+    return; // Not a valid US patent page
+  }
 
   const { patentId, patentType, kindCode } = patentInfo;
+  if (patentId === initializedPatentId) return;
+  initializedPatentId = patentId;
+  const gen = ++initGeneration;
+
   const pdfUrl = await waitForPdfLink();
+  // User navigated away while waiting for the PDF link — drop stale notification
+  if (gen !== initGeneration) return;
 
   if (pdfUrl) {
     chrome.runtime.sendMessage({
@@ -149,14 +172,34 @@ async function init() {
       patentType,
       kindCode,
       pdfUrl,
-    });
+    }).catch(() => {});
   } else {
     chrome.runtime.sendMessage({
       type: MSG.PDF_LINK_NOT_FOUND,
       patentId,
       patentType,
       kindCode,
-    });
+    }).catch(() => {});
+  }
+}
+
+// Watch for Google Patents SPA client-side navigations (history.pushState / popstate)
+let lastObservedPath = window.location.pathname;
+function checkSpaNavigation() {
+  if (window.location.pathname !== lastObservedPath) {
+    lastObservedPath = window.location.pathname;
+    dismissCitationUI();
+    init();
+  }
+}
+window.addEventListener('popstate', checkSpaNavigation);
+if (typeof window.navigation?.addEventListener === 'function') {
+  window.navigation.addEventListener('navigatesuccess', checkSpaNavigation);
+} else {
+  // Fallback for Firefox/browsers without the Navigation API
+  const urlObserver = new MutationObserver(checkSpaNavigation);
+  if (document.documentElement) {
+    urlObserver.observe(document.documentElement, { childList: true, subtree: true });
   }
 }
 
@@ -171,11 +214,17 @@ const DEFAULT_SETTINGS = {
   triggerMode: 'floating-button',
   displayMode: 'default',
   includePatentNumber: false,
+  citationFormat: 'short',
+  customTemplate: '',
+  exhibitNumber: '',
+  includeClaimNumber: false,
+  autoSaveBasket: false,
   debugMode: false,   // DBG-01/02: default off; TRIG-04 holds until toggled
 };
 
 let selectionTimeout = null;
 let currentSelectionRect = null;
+let lastSelectedText = '';
 let cachedSettings = { ...DEFAULT_SETTINGS };
 let citationInProgress = false;
 let lastCitationResult = null;   // { type, citation?, confidence?, reason?, rect? } | null
@@ -183,7 +232,7 @@ let lastSelectionFingerprint = null;  // string fingerprint for copy-handler val
 
 // Load settings on init
 chrome.storage.sync.get(DEFAULT_SETTINGS, (settings) => {
-  cachedSettings = settings;
+  cachedSettings = { ...DEFAULT_SETTINGS, ...settings };
 });
 
 // Listen for settings changes
@@ -192,7 +241,21 @@ chrome.storage.onChanged.addListener((changes, area) => {
     if (changes.triggerMode) cachedSettings.triggerMode = changes.triggerMode.newValue;
     if (changes.displayMode) cachedSettings.displayMode = changes.displayMode.newValue;
     if (changes.includePatentNumber) cachedSettings.includePatentNumber = changes.includePatentNumber.newValue;
+    if (changes.citationFormat) cachedSettings.citationFormat = changes.citationFormat.newValue;
+    if (changes.customTemplate) cachedSettings.customTemplate = changes.customTemplate.newValue;
+    if (changes.exhibitNumber) cachedSettings.exhibitNumber = changes.exhibitNumber.newValue;
+    if (changes.includeClaimNumber) cachedSettings.includeClaimNumber = changes.includeClaimNumber.newValue;
+    if (changes.autoSaveBasket) cachedSettings.autoSaveBasket = changes.autoSaveBasket.newValue;
     if (changes.debugMode) cachedSettings.debugMode = changes.debugMode.newValue;
+  }
+});
+
+// Global hotkey: Ctrl+Shift+L / Cmd+Shift+L opens the Reverse Citation Quick-Jump Bar
+document.addEventListener('keydown', (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'l') {
+    if (!extractPatentInfo()) return;
+    event.preventDefault();
+    openReverseLookupUI();
   }
 });
 
@@ -290,7 +353,10 @@ async function preSilentCitation(selectedText, rect) {
   const data = await chrome.storage.local.get('currentPatent');
   const patent = data.currentPatent;
 
-  if (!patent || patent.status !== 'parsed') {
+  // If currentPatent tracks THIS patent and isn't parsed yet, skip silent lookup.
+  // If currentPatent belongs to a different tab's patent, still attempt lookup in case
+  // this patent's PositionMap is already cached in IndexedDB.
+  if (!patent || (patent.patentId === patentId && patent.status !== 'parsed')) {
     // PDF not ready -- no interference, no toast (matches CONTEXT.md decision)
     lastCitationResult = { type: 'plain' };
     return;
@@ -306,6 +372,8 @@ async function preSilentCitation(selectedText, rect) {
     patentId,
     contextBefore: context.contextBefore || '',
     contextAfter: context.contextAfter || '',
+  }).catch(() => {
+    lastCitationResult = { type: 'plain' };
   });
   // CITATION_RESULT handler updates lastCitationResult when result arrives
 }
@@ -417,34 +485,89 @@ function getSelectionContext() {
 }
 
 /**
- * Get the last 3 digits of the numeric portion of a patent ID.
- * E.g., "US11427642B2" → "642"
- *
- * @param {string} patentId - The patent ID string (e.g., "US11427642B2").
- * @returns {string | null} Last 3 digits, or null if not parseable.
+ * Format a citation using the unified citation-formatter and current user settings.
  */
-function getShortPatentNumber(patentId) {
-  if (!patentId) return null;
-  const numericMatch = patentId.match(/US(\d+)/);
-  if (!numericMatch) return null;
-  return numericMatch[1].slice(-3);
+function applyPatentPrefix(citation, patentId, patentType, extra = {}) {
+  const meta = extractPatentMetadata();
+  return formatStyledCitation({
+    rawCitation: citation,
+    startEntry: extra.startEntry || null,
+    endEntry: extra.endEntry || null,
+    patentId,
+    patentType,
+    inventor: meta.inventor,
+    claimNumber: extra.claimNumber ?? null,
+    quote: extra.quote || lastSelectedText || '',
+    options: cachedSettings,
+  });
 }
 
 /**
- * Apply optional patent number prefix to a citation string.
- * When includePatentNumber setting is enabled, prepends "'NNN Pat., " or "'NNN App., ".
- *
- * @param {string} citation - The citation text (e.g., "4:5-20" or "[0045]").
- * @param {string} patentId - The patent ID (e.g., "US11427642B2").
- * @param {string} patentType - PATENT_TYPE.GRANT or PATENT_TYPE.APPLICATION.
- * @returns {string} Citation with or without prefix.
+ * Save a generated citation to the persistent Citation Basket in chrome.storage.local.
  */
-function applyPatentPrefix(citation, patentId, patentType) {
-  if (!cachedSettings.includePatentNumber || !patentId) return citation;
-  const short = getShortPatentNumber(patentId);
-  if (!short) return citation;
-  const suffix = patentType === PATENT_TYPE.APPLICATION ? 'App.' : 'Pat.';
-  return `'${short} ${suffix}, ${citation}`;
+async function saveCitationToBasket({ patentId, citation, quote, confidence, claimNumber }) {
+  try {
+    const meta = extractPatentMetadata();
+    const stored = await chrome.storage.local.get(BASKET_STORAGE_KEY);
+    const updated = addToBasket(stored[BASKET_STORAGE_KEY], {
+      patentId,
+      inventor: meta.inventor || '',
+      citation,
+      quote,
+      url: window.location.href,
+      confidence,
+      claimNumber: claimNumber ?? null,
+    });
+    await chrome.storage.local.set({ [BASKET_STORAGE_KEY]: updated });
+  } catch (err) {
+    console.warn('[PCT] Failed to save citation to basket:', err?.message || err);
+  }
+}
+
+/**
+ * Open the Reverse-Lookup Quick-Jump Bar and execute a jump query if provided.
+ */
+function openReverseLookupUI(initialQuery = '') {
+  showReverseLookupBar((query) => executeReverseJump(query), initialQuery);
+  if (initialQuery) {
+    executeReverseJump(initialQuery);
+  }
+}
+
+/**
+ * Execute a reverse citation jump on the current patent page.
+ */
+function executeReverseJump(query) {
+  const parsed = parseCitationQuery(query);
+  if (!parsed) {
+    updateReverseLookupBarStatus('Unrecognized citation. Try "5:12-14", "col. 5, ll. 12-14", or "[0045]".', 'error');
+    return;
+  }
+
+  if (parsed.type === 'paragraph') {
+    const ok = jumpToParagraphInDom(parsed.startPara);
+    if (ok) {
+      updateReverseLookupBarStatus(`Jumped to ¶ [${parsed.startPara}]`, 'ok');
+    } else {
+      updateReverseLookupBarStatus(`Paragraph [${parsed.startPara}] not found on this page.`, 'error');
+    }
+    return;
+  }
+
+  const patentInfo = extractPatentInfo();
+  if (!patentInfo) {
+    updateReverseLookupBarStatus('Not on a supported patent page.', 'error');
+    return;
+  }
+
+  updateReverseLookupBarStatus('Looking up column/line in PDF map…', 'info');
+  chrome.runtime.sendMessage({
+    type: EXT_MSG.REVERSE_LOOKUP,
+    query,
+    patentId: patentInfo.patentId,
+  }).catch(() => {
+    updateReverseLookupBarStatus('Reverse lookup failed — reload the page and try again.', 'error');
+  });
 }
 
 /**
@@ -458,6 +581,7 @@ function applyPatentPrefix(citation, patentId, patentType) {
  */
 async function generateCitation(selectedText, rect) {
   citationInProgress = true;
+  lastSelectedText = selectedText || '';
   const patentInfo = extractPatentInfo();
   if (!patentInfo) {
     citationInProgress = false;
@@ -474,13 +598,23 @@ async function generateCitation(selectedText, rect) {
 
     citationInProgress = false;
     if (result) {
-      const prefixedCitation = applyPatentPrefix(result.citation, patentId, patentType);
+      const prefixedCitation = applyPatentPrefix(result.citation, patentId, patentType, { quote: selectedText });
       const confidenceTier = mapConfidenceTier(result.confidence);
       // Persist for the options-page "report a problem" fallback (page mode has no live
       // citation context of its own) — see options.js buildPrebuiltContext.
       chrome.storage.local.set({
         lastCitationOutcome: { patentId, returnedCitation: prefixedCitation, confidenceTier },
       });
+      const basketPayload = {
+        patentId,
+        citation: prefixedCitation,
+        quote: selectedText,
+        confidence: result.confidence,
+        claimNumber: null,
+      };
+      if (cachedSettings.autoSaveBasket) {
+        saveCitationToBasket(basketPayload);
+      }
       showCitationPopup(
         prefixedCitation,
         rect || currentSelectionRect,
@@ -492,6 +626,11 @@ async function generateCitation(selectedText, rect) {
           confidenceTier,
           returnedCitation: prefixedCitation,   // PAY: the citation the user is reporting on
           debugMode: cachedSettings.debugMode,   // DBG-02: read from cachedSettings at call time
+        },
+        {
+          quoteText: selectedText,
+          onSaveBasket: () => saveCitationToBasket(basketPayload),
+          alreadySaved: cachedSettings.autoSaveBasket,
         }
       );
     } else {
@@ -507,7 +646,7 @@ async function generateCitation(selectedText, rect) {
     const data = await chrome.storage.local.get('currentPatent');
     const patent = data.currentPatent;
 
-    if (!patent || patent.status !== 'parsed') {
+    if (!patent || (patent.patentId === patentId && patent.status !== 'parsed')) {
       const isTransient = patent?.status === 'fetching' || patent?.status === 'parsing';
       const statusMsg = isTransient
         ? 'PDF is still being analyzed, please wait...'
@@ -529,13 +668,21 @@ async function generateCitation(selectedText, rect) {
     // Extract surrounding context for multi-occurrence disambiguation
     const context = getSelectionContext();
 
-    // Send lookup request to service worker
+    // Send lookup request to service worker; recover cleanly if SW/extension context fails
     chrome.runtime.sendMessage({
       type: MSG.LOOKUP_POSITION,
       selectedText: selectedText,
       patentId: patentId,
       contextBefore: context.contextBefore || '',
       contextAfter: context.contextAfter || '',
+    }).catch((err) => {
+      console.warn('[PCT] Lookup send failed:', err?.message || err);
+      citationInProgress = false;
+      showErrorPopup(
+        'Citation lookup failed',
+        rect || currentSelectionRect,
+        { category: 'tool_not_working', confidenceTier: 'red' }
+      );
     });
   }
 }
@@ -551,8 +698,36 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // Context menu trigger from service worker
     const rect = currentSelectionRect || { top: 100, bottom: 130, left: 100, right: 200 };
     generateCitation(message.selectedText, rect);
+  } else if (message.type === EXT_MSG.OPEN_REVERSE_LOOKUP) {
+    openReverseLookupUI(message.query || '');
+  } else if (message.type === EXT_MSG.REVERSE_LOOKUP_RESULT) {
+    handleReverseLookupResult(message);
   }
 });
+
+function handleReverseLookupResult(message) {
+  if (!message.success) {
+    const errText =
+      message.error === 'no-position-map'
+        ? 'PDF map is not ready yet — wait for the blue icon.'
+        : message.error === 'citation-out-of-range'
+          ? 'Column/line not found in this patent.'
+          : 'Reverse lookup failed.';
+    updateReverseLookupBarStatus(errText, 'error');
+    return;
+  }
+
+  const jumped = jumpToTextInDom(message.targetText);
+  if (jumped) {
+    updateReverseLookupBarStatus('Jumped & highlighted passage on page.', 'ok', message.contextLines);
+  } else {
+    updateReverseLookupBarStatus(
+      'Found in PDF (shown below), but could not locate matching text in HTML.',
+      'info',
+      message.contextLines
+    );
+  }
+}
 
 /**
  * Handle citation result from the offscreen document (via service worker).
@@ -566,7 +741,11 @@ function handleCitationResult(message) {
   if (cachedSettings.triggerMode === 'silent') {
     if (message.success && message.confidence >= 0.80) {
       const patentInfo = extractPatentInfo();
-      const citation = applyPatentPrefix(message.citation, patentInfo?.patentId, patentInfo?.patentType);
+      const citation = applyPatentPrefix(message.citation, patentInfo?.patentId, patentInfo?.patentType, {
+        startEntry: message.startEntry,
+        endEntry: message.endEntry,
+        claimNumber: message.claimNumber,
+      });
       lastCitationResult = { type: 'success', citation, confidence: message.confidence, rect };
     } else if (message.success && message.confidence < 0.80) {
       lastCitationResult = { type: 'failure', reason: 'Low confidence \u2014 plain text copied', rect };
@@ -585,13 +764,28 @@ function handleCitationResult(message) {
 
   if (message.success) {
     const patentInfo = extractPatentInfo();
-    const prefixedCitation = applyPatentPrefix(message.citation, patentInfo?.patentId, patentInfo?.patentType);
+    const prefixedCitation = applyPatentPrefix(message.citation, patentInfo?.patentId, patentInfo?.patentType, {
+      startEntry: message.startEntry,
+      endEntry: message.endEntry,
+      claimNumber: message.claimNumber,
+      quote: lastSelectedText,
+    });
     const confidenceTier = mapConfidenceTier(message.confidence);
     // Persist for the options-page "report a problem" fallback — see options.js buildPrebuiltContext.
     if (patentInfo?.patentId) {
       chrome.storage.local.set({
         lastCitationOutcome: { patentId: patentInfo.patentId, returnedCitation: prefixedCitation, confidenceTier },
       });
+    }
+    const basketPayload = {
+      patentId: patentInfo?.patentId || '',
+      citation: prefixedCitation,
+      quote: lastSelectedText,
+      confidence: message.confidence,
+      claimNumber: message.claimNumber ?? null,
+    };
+    if (cachedSettings.autoSaveBasket) {
+      saveCitationToBasket(basketPayload);
     }
     showCitationPopup(
       prefixedCitation,
@@ -604,6 +798,13 @@ function handleCitationResult(message) {
         confidenceTier,
         returnedCitation: prefixedCitation,   // PAY: the citation the user is reporting on
         debugMode: cachedSettings.debugMode,   // DBG-02: read from cachedSettings at call time
+      },
+      {
+        quoteText: lastSelectedText,
+        contextLines: message.contextLines || [],
+        claimNumber: message.claimNumber ?? null,
+        onSaveBasket: () => saveCitationToBasket(basketPayload),
+        alreadySaved: cachedSettings.autoSaveBasket,
       }
     );
   } else {

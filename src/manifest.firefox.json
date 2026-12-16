@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Patent Citation Tool",
-  "version": "5.0.1",
+  "version": "7.0.0",
   "description": "Get accurate citation references from Google Patents",
 
   "browser_specific_settings": {
@@ -39,7 +39,11 @@
 
   "content_scripts": [
     {
-      "matches": ["https://patents.google.com/patent/US*"],
+      "matches": [
+        "https://patents.google.com/patent/US*",
+        "https://patents.google.com/patent/EP*",
+        "https://patents.google.com/patent/WO*"
+      ],
       "js": ["content/content.js"],
       "run_at": "document_idle"
     }

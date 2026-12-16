@@ -1,44 +1,23 @@
 import { CACHE_VERSION, validateCachePayload } from '../shared/cache-schema.js';
 /**
- * Offscreen document for the Patent Citation Tool extension.
+ * Offscreen document adapter for the Chrome Patent Citation Tool extension.
  *
- * Responsibilities:
- * - Fetch patent PDF binary from Google Patents storage
- * - Retry once on failure (silent retry per user decision)
- * - Store PDF blob in IndexedDB for later use
- * - Parse PDF to extract positioned text items using PDF.js
- * - Report success/failure back to service worker via message passing
- *
- * NOTE: Offscreen documents have access to chrome.runtime and chrome.storage
- * (among other extension APIs). IndexedDB is a web API and works fine here.
- *
- * This file is an ES module (loaded via <script type="module">).
+ * Thin message-passing wrapper around src/shared/patent-pipeline.js so Chrome
+ * and Firefox execute identical cache, fetch, parse, forward-lookup, and
+ * reverse-lookup logic.
  */
 
-import { extractTextFromPdf, configurePdfWorker } from '../shared/pdf-parser.js';
-import { buildPositionMap } from '../shared/position-map-builder.js';
+import { configurePdfWorker, extractTextFromPdf } from '../shared/pdf-parser.js';
+import { createPatentPipeline, DEFAULT_WORKER_URL } from '../shared/patent-pipeline.js';
+import { MSG, EXT_MSG } from '../shared/constants.js';
 
 configurePdfWorker(chrome.runtime.getURL('lib/pdf.worker.mjs'));
-import { MSG } from '../shared/constants.js';
-import { matchAndCite } from '../shared/matching.js';
 
-// Worker configuration — Cloudflare Worker proxy for USPTO ODP and KV cache
-const WORKER_URL = 'https://pct.tonyrowles.com';
 // Token injected at build time by esbuild define (SEC-02). Never a literal.
 const PROXY_TOKEN = __PROXY_TOKEN__;
 
-
-
-// ---------------------------------------------------------------------------
-// Test-mode hook — Phase 30 E2E fault-injection support
-// ---------------------------------------------------------------------------
-
 /**
- * Read optional test-mode overrides from chrome.storage.local.
- * In production, no keys are set and this returns defaults — behavior unchanged.
- * Used ONLY by E2E fault-injection tests (Phase 30).
- *
- * @returns {Promise<{cacheVersion: string, testMode: boolean}>}
+ * Read optional test-mode overrides from chrome.storage.local (Phase 30 E2E).
  */
 async function readTestModeOverrides() {
   try {
@@ -52,467 +31,184 @@ async function readTestModeOverrides() {
   }
 }
 
+const pipeline = createPatentPipeline({
+  proxyToken: PROXY_TOKEN,
+  workerUrl: DEFAULT_WORKER_URL,
+  logPrefix: '[Offscreen]',
+  getOverrides: readTestModeOverrides,
+  extractText: extractTextFromPdf,
+});
+
 // ---------------------------------------------------------------------------
 // Message listener — top-level registration
 // ---------------------------------------------------------------------------
 
-
-
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message) => {
   if (message.type === MSG.FETCH_PDF) {
-    fetchPdfWithRetry(message.pdfUrl, message.patentId);
+    handleFetchPdf(message.pdfUrl, message.patentId);
   } else if (message.type === MSG.PARSE_PDF) {
-    parsePdf(message.patentId);
+    handleParsePdf(message.patentId);
   } else if (message.type === MSG.LOOKUP_POSITION && message.tabId) {
     // Only process if tabId is present (forwarded by service worker).
-    // Content script's chrome.runtime.sendMessage also reaches us directly
-    // but without tabId — ignore those to prevent duplicate processing.
-    lookupPosition(message.selectedText, message.patentId, message.tabId,
-      message.contextBefore || '', message.contextAfter || '');
+    handleLookupPosition(
+      message.selectedText,
+      message.patentId,
+      message.tabId,
+      message.contextBefore || '',
+      message.contextAfter || ''
+    );
+  } else if (message.type === EXT_MSG.REVERSE_LOOKUP && message.tabId) {
+    handleReverseLookup(message.query, message.patentId, message.tabId);
   } else if (message.type === MSG.FETCH_USPTO_PDF) {
-    fetchUsptoWithRetry(message.patentId);
+    handleFetchUspto(message.patentId);
   } else if (message.type === MSG.CHECK_CACHE) {
     handleCheckCache(message.patentId, message.pdfUrl);
-
   }
-  // Don't return true — these are fire-and-forget, no sendResponse needed
 });
 
 // ---------------------------------------------------------------------------
-// PDF parsing
+// Message handlers delegating to shared PatentPipeline
 // ---------------------------------------------------------------------------
 
-/**
- * Parse a stored PDF to extract positioned text items.
- *
- * Reads the PDF blob from IndexedDB, converts to ArrayBuffer,
- * extracts text via PDF.js, and stores results back in IndexedDB.
- *
- * @param {string} patentId - The patent identifier to look up in IndexedDB.
- */
-async function parsePdf(patentId) {
-  try {
-    const db = await openDb();
-    const record = await new Promise((resolve, reject) => {
-      const tx = db.transaction('pdfs', 'readonly');
-      const store = tx.objectStore('pdfs');
-      const request = store.get(patentId);
-
-      request.onsuccess = () => {
-        resolve(request.result);
-      };
-      request.onerror = (event) => {
-        reject(new Error(`IndexedDB read failed: ${event.target.error}`));
-      };
-      tx.oncomplete = () => {
-        db.close();
-      };
-    });
-
-    if (!record || !record.pdf) {
-      throw new Error(`No PDF found in IndexedDB for ${patentId}`);
-    }
-
-    const arrayBuffer = await record.pdf.arrayBuffer();
-    const pageResults = await extractTextFromPdf(arrayBuffer);
-
-    // Build PositionMap from extracted text items
-    const positionMap = buildPositionMap(pageResults);
-
-    // Validate: if positionMap is empty but we had text items, something went wrong
-    if (positionMap.length === 0) {
-      const totalItems = pageResults.reduce((sum, p) => sum + p.items.length, 0);
-      if (totalItems > 0) {
-        console.warn(`[Offscreen] Patent has ${totalItems} text items but no two-column pages detected`);
-      }
-    }
-
-    // Store positionMap in IndexedDB alongside the PDF
-    const dbWrite = await openDb();
-    await new Promise((resolve, reject) => {
-      const tx = dbWrite.transaction('pdfs', 'readwrite');
-      const store = tx.objectStore('pdfs');
-
-      store.put({
-        patentId: record.patentId,
-        pdf: record.pdf,
-        timestamp: record.timestamp,
-        textItems: pageResults,
-        positionMap: positionMap,
-        positionMapMeta: {
-          totalLines: positionMap.length,
-          totalColumns: positionMap.length > 0 ? positionMap[positionMap.length - 1].column : 0,
-          hasClaimsSection: positionMap.some(e => e.section === 'claims'),
-          builtAt: Date.now(),
-        },
-      });
-
-      tx.oncomplete = () => {
-        dbWrite.close();
-        resolve();
-      };
-      tx.onerror = (event) => {
-        dbWrite.close();
-        reject(new Error(`IndexedDB write failed: ${event.target.error}`));
-      };
-    });
-
-    chrome.runtime.sendMessage({
-      type: MSG.PARSE_RESULT,
-      success: true,
-      patentId,
-      pageCount: pageResults.length,
-      lineCount: positionMap.length,
-      columnCount: positionMap.length > 0 ? positionMap[positionMap.length - 1].column : 0,
-    });
-  } catch (error) {
-    if (error.message === 'NO_TEXT_LAYER') {
-      chrome.runtime.sendMessage({
-        type: MSG.PARSE_RESULT,
-        success: false,
-        patentId,
-        error: 'no-text-layer',
-      });
-    } else {
-      console.error(`[Offscreen] PDF parse error for ${patentId}:`, error);
-      chrome.runtime.sendMessage({
-        type: MSG.PARSE_RESULT,
-        success: false,
-        patentId,
-        error: error.message,
-      });
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// PDF fetch with retry
-// ---------------------------------------------------------------------------
-
-/**
- * Fetch a PDF from the given URL with one silent retry on failure.
- *
- * @param {string} pdfUrl - The URL to fetch the PDF from.
- * @param {string} patentId - The patent identifier for storage key.
- * @param {number} retries - Number of retries remaining (default 1).
- */
-async function fetchPdfWithRetry(pdfUrl, patentId, retries = 1) {
-  try {
-    const response = await fetch(pdfUrl);
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-    }
-
-    const blob = await response.blob();
-    await storePdfInIndexedDB(patentId, blob);
-
-    chrome.runtime.sendMessage({
-      type: MSG.PDF_FETCH_RESULT,
-      success: true,
-      patentId,
-    });
-  } catch (error) {
-    if (retries > 0) {
-      // One silent retry after 1 second delay
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-      return fetchPdfWithRetry(pdfUrl, patentId, retries - 1);
-    }
-
-    // Final failure — report back to service worker
-    chrome.runtime.sendMessage({
-      type: MSG.PDF_FETCH_RESULT,
-      success: false,
-      patentId,
-      error: error.message,
-    });
-  }
-}
-
-// ---------------------------------------------------------------------------
-// USPTO fetch with retry
-// ---------------------------------------------------------------------------
-
-/**
- * Fetch a patent PDF from the Cloudflare Worker with one silent retry on failure.
- *
- * Mirrors fetchPdfWithRetry but calls the Worker proxy instead of Google Patents.
- * On success, stores blob via existing storePdfInIndexedDB so parsePdf() can
- * read it identically to a Google-fetched PDF (UPTO-03).
- *
- * @param {string} patentId - The patent identifier (e.g. "US11234567B2").
- * @param {number} retries - Number of retries remaining (default 1).
- */
-async function fetchUsptoWithRetry(patentId, retries = 1) {
-  try {
-    const workerUrl = `${WORKER_URL}?patent=${encodeURIComponent(patentId)}`;
-    const response = await fetch(workerUrl, {
-      headers: { 'Authorization': `Bearer ${PROXY_TOKEN}` },
-    });
-    if (!response.ok) {
-      const errorText = await response.text().catch(() => `HTTP ${response.status}`);
-      throw new Error(errorText);
-    }
-    const blob = await response.blob();
-    await storePdfInIndexedDB(patentId, blob);
-    chrome.runtime.sendMessage({
-      type: MSG.USPTO_FETCH_RESULT,
-      success: true,
-      patentId,
-    });
-  } catch (error) {
-    if (retries > 0) {
-      // One silent retry after 1 second delay
-      await new Promise((r) => setTimeout(r, 1000));
-      return fetchUsptoWithRetry(patentId, retries - 1);
-    }
-
-    // Final failure — report back to service worker
-    chrome.runtime.sendMessage({
-      type: MSG.USPTO_FETCH_RESULT,
-      success: false,
-      patentId,
-      error: error.message,
-    });
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Cache check and hit handling (CACH-01, CACH-02)
-// ---------------------------------------------------------------------------
-
-/**
- * Check the Cloudflare KV cache for a pre-parsed position map.
- * Uses a 3-second AbortController timeout — falls through silently on timeout or error.
- *
- * @param {string} patentId - The patent identifier to look up in the cache.
- * @returns {Promise<object|null>} The cached data or null on miss/timeout/error.
- */
-async function checkCache(patentId) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 3000);
-
-  try {
-    const { cacheVersion } = await readTestModeOverrides();
-    const url = `${WORKER_URL}/cache?patent=${encodeURIComponent(patentId)}&v=${cacheVersion}`;
-    const response = await fetch(url, {
-      headers: { 'Authorization': `Bearer ${PROXY_TOKEN}` },
-      signal: controller.signal,
-    });
-    clearTimeout(timeoutId);
-
-    if (!response.ok) return null;  // 404 = cache miss, other errors = fallthrough
-    const cached = await response.json();
-    return validateCachePayload(cached) ? cached : null;
-  } catch (err) {
-    clearTimeout(timeoutId);
-    // AbortError (timeout) or network error — fall through silently
-    console.warn('[Offscreen] Cache check failed:', err.message);
-    return null;
-  }
-}
-
-/**
- * Orchestrate cache check and route to hit or miss handler.
- *
- * @param {string} patentId - The patent identifier.
- * @param {string|null} pdfUrl - The PDF URL to pass through on miss.
- */
 async function handleCheckCache(patentId, pdfUrl) {
   console.log(`[Offscreen] Checking cache for ${patentId}`);
-  const cached = await checkCache(patentId);
+  const cached = await pipeline.checkServerCache(patentId);
 
-  if (cached && cached.entries && cached.meta) {
+  if (cached && validateCachePayload(cached) && cached.entries && cached.meta) {
     console.log(`[Offscreen] Cache HIT for ${patentId} — ${cached.entries.length} entries`);
-    await handleCacheHit(patentId, cached);
+    try {
+      await pipeline.storePositionMap(patentId, cached.entries, cached.meta, { throwOnError: true });
+      chrome.runtime.sendMessage({
+        type: MSG.CACHE_HIT_RESULT,
+        patentId,
+        lineCount: cached.meta.totalLines,
+        columnCount: cached.meta.totalColumns,
+      });
+    } catch (err) {
+      console.warn('[Offscreen] Cache hit IndexedDB write failed:', err.message);
+      chrome.runtime.sendMessage({
+        type: MSG.CACHE_MISS,
+        patentId,
+        pdfUrl,
+      });
+    }
   } else {
     console.log(`[Offscreen] Cache MISS for ${patentId}`);
     chrome.runtime.sendMessage({
       type: MSG.CACHE_MISS,
       patentId,
-      pdfUrl,  // pass through for service worker to continue PDF fetch
+      pdfUrl,
     });
   }
 }
 
-/**
- * Store position map from cache hit into IndexedDB and signal service worker.
- *
- * Critical: positionMap MUST be written to IndexedDB — lookupPosition() reads
- * from IndexedDB exclusively. Without this write, cache hit causes 'no-position-map' errors.
- *
- * @param {string} patentId - The patent identifier.
- * @param {object} cachedData - The cached data with entries and meta.
- */
-async function handleCacheHit(patentId, cachedData) {
+async function handleFetchPdf(pdfUrl, patentId) {
   try {
-    const db = await openDb();
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction('pdfs', 'readwrite');
-      const store = tx.objectStore('pdfs');
-      store.put({
-        patentId,
-        pdf: null,             // No PDF blob on cache hit
-        timestamp: Date.now(),
-        positionMap: cachedData.entries,
-        positionMapMeta: cachedData.meta,
-      });
-      tx.oncomplete = () => { db.close(); resolve(); };
-      tx.onerror = (e) => { db.close(); reject(e); };
-    });
-
+    const blob = await pipeline.fetchBlobWithRetry(pdfUrl, {});
+    await pipeline.storePdfBlob(patentId, blob);
     chrome.runtime.sendMessage({
-      type: MSG.CACHE_HIT_RESULT,
+      type: MSG.PDF_FETCH_RESULT,
+      success: true,
       patentId,
-      lineCount: cachedData.meta.totalLines,
-      columnCount: cachedData.meta.totalColumns,
     });
-  } catch (err) {
-    console.warn('[Offscreen] Cache hit IndexedDB write failed:', err.message);
-    // Fall through to PDF fetch on IndexedDB failure
+  } catch (error) {
     chrome.runtime.sendMessage({
-      type: MSG.CACHE_MISS,
+      type: MSG.PDF_FETCH_RESULT,
+      success: false,
       patentId,
-      pdfUrl: null,  // pdfUrl not available here; service worker will need to handle
+      error: error.message,
     });
   }
 }
 
-
-// ---------------------------------------------------------------------------
-// IndexedDB operations
-// ---------------------------------------------------------------------------
-
-/**
- * Open the patent-cite-tool IndexedDB database.
- *
- * @returns {Promise<IDBDatabase>} The opened database.
- */
-function openDb() {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open('patent-cite-tool', 2);
-
-    request.onupgradeneeded = (event) => {
-      const db = event.target.result;
-      // Discard maps persisted before operator-only cache writes and the parser fixes.
-      if (event.oldVersion < 2 && db.objectStoreNames.contains('pdfs')) db.deleteObjectStore('pdfs');
-      if (!db.objectStoreNames.contains('pdfs')) {
-        db.createObjectStore('pdfs', { keyPath: 'patentId' });
-      }
-    };
-
-    request.onsuccess = (event) => {
-      resolve(event.target.result);
-    };
-
-    request.onerror = (event) => {
-      reject(new Error(`IndexedDB open failed: ${event.target.error}`));
-    };
-  });
-}
-
-/**
- * Store a PDF blob in IndexedDB.
- *
- * @param {string} patentId - The patent identifier (used as key).
- * @param {Blob} blob - The PDF binary data.
- * @returns {Promise<void>} Resolves when the transaction completes.
- */
-async function storePdfInIndexedDB(patentId, blob) {
-  const db = await openDb();
-
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction('pdfs', 'readwrite');
-    const store = tx.objectStore('pdfs');
-
-    store.put({
-      patentId,
-      pdf: blob,
-      timestamp: Date.now(),
-    });
-
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-
-    tx.onerror = (event) => {
-      db.close();
-      reject(new Error(`IndexedDB write failed: ${event.target.error}`));
-    };
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Citation lookup — retrieve PositionMap and run matching
-// ---------------------------------------------------------------------------
-
-/**
- * Look up selected text in the stored PositionMap.
- *
- * Retrieves the PositionMap from IndexedDB, runs the matching
- * algorithm, and sends the result back via CITATION_RESULT message.
- *
- * @param {string} selectedText - Text selected by the user.
- * @param {string} patentId - Patent identifier for IndexedDB lookup.
- * @param {number} tabId - Tab ID for routing the response back.
- */
-async function lookupPosition(selectedText, patentId, tabId, contextBefore, contextAfter) {
+async function handleFetchUspto(patentId) {
   try {
-    const db = await openDb();
-    const record = await new Promise((resolve, reject) => {
-      const tx = db.transaction('pdfs', 'readonly');
-      const store = tx.objectStore('pdfs');
-      const request = store.get(patentId);
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = (event) => reject(new Error(`IndexedDB read: ${event.target.error}`));
-      tx.oncomplete = () => db.close();
+    const workerUrl = `${DEFAULT_WORKER_URL}?patent=${encodeURIComponent(patentId)}`;
+    const blob = await pipeline.fetchBlobWithRetry(workerUrl, {
+      headers: { 'Authorization': `Bearer ${PROXY_TOKEN}` },
     });
+    await pipeline.storePdfBlob(patentId, blob);
+    chrome.runtime.sendMessage({
+      type: MSG.USPTO_FETCH_RESULT,
+      success: true,
+      patentId,
+    });
+  } catch (error) {
+    chrome.runtime.sendMessage({
+      type: MSG.USPTO_FETCH_RESULT,
+      success: false,
+      patentId,
+      error: error.message,
+    });
+  }
+}
 
-    if (!record || !record.positionMap || record.positionMap.length === 0) {
-      chrome.runtime.sendMessage({
-        type: MSG.CITATION_RESULT,
-        tabId,
-        success: false,
-        error: 'no-position-map',
-      });
-      return;
-    }
+async function handleParsePdf(patentId) {
+  const record = await pipeline.readRecord(patentId);
+  if (!record || !record.pdf) {
+    chrome.runtime.sendMessage({
+      type: MSG.PARSE_RESULT,
+      success: false,
+      patentId,
+      error: `No PDF found in IndexedDB for ${patentId}`,
+    });
+    return;
+  }
 
-    const pm = record.positionMap;
-    const result = matchAndCite(selectedText, pm, contextBefore, contextAfter);
+  const result = await pipeline.parseBlob(patentId, record.pdf);
+  chrome.runtime.sendMessage({
+    type: MSG.PARSE_RESULT,
+    patentId,
+    ...result,
+  });
+}
 
-    if (result) {
+async function handleLookupPosition(selectedText, patentId, tabId, contextBefore, contextAfter) {
+  try {
+    const res = await pipeline.lookupPosition(selectedText, patentId, contextBefore, contextAfter);
+    if (res.status === 'ok') {
       chrome.runtime.sendMessage({
         type: MSG.CITATION_RESULT,
         tabId,
         success: true,
-        citation: result.citation,
-        confidence: result.confidence,
-        startEntry: {
-          column: result.startEntry.column,
-          lineNumber: result.startEntry.lineNumber,
-          page: result.startEntry.page,
-          section: result.startEntry.section,
-        },
-        endEntry: {
-          column: result.endEntry.column,
-          lineNumber: result.endEntry.lineNumber,
-          page: result.endEntry.page,
-          section: result.endEntry.section,
-        },
+        citation: res.citation,
+        confidence: res.confidence,
+        claimNumber: res.claimNumber,
+        contextLines: res.contextLines,
+        startEntry: res.startEntry,
+        endEntry: res.endEntry,
       });
     } else {
       chrome.runtime.sendMessage({
         type: MSG.CITATION_RESULT,
         tabId,
         success: false,
-        error: 'no-match',
+        error: res.status,
       });
     }
   } catch (error) {
     console.error('[Offscreen] Lookup error:', error);
     chrome.runtime.sendMessage({
       type: MSG.CITATION_RESULT,
+      tabId,
+      success: false,
+      error: error.message,
+    });
+  }
+}
+
+async function handleReverseLookup(query, patentId, tabId) {
+  try {
+    const res = await pipeline.reverseLookup(query, patentId);
+    chrome.runtime.sendMessage({
+      type: EXT_MSG.REVERSE_LOOKUP_RESULT,
+      tabId,
+      ...res,
+    });
+  } catch (error) {
+    console.error('[Offscreen] Reverse lookup error:', error);
+    chrome.runtime.sendMessage({
+      type: EXT_MSG.REVERSE_LOOKUP_RESULT,
       tabId,
       success: false,
       error: error.message,

@@ -469,3 +469,28 @@ describe('Extension Bearer path — preserved behavior (no regression)', () => {
     expect(response.status).toBe(401);
   });
 });
+
+describe('GET /webapp/paragraphs — Origin-only published application & EP/WO paragraphs', () => {
+  it('rejects unauthenticated and Bearer-only requests with 403', async () => {
+    const unauth = await worker.fetch(
+      makeUnauthRequest('/webapp/paragraphs?patent=US20230123456A1'),
+      env, createExecutionContext()
+    );
+    expect(unauth.status).toBe(403);
+
+    const bearer = await worker.fetch(
+      makeBearerRequest('/webapp/paragraphs?patent=US20230123456A1', { ip: '10.21.0.1' }),
+      env, createExecutionContext()
+    );
+    expect(bearer.status).toBe(403);
+  });
+
+  it('rejects malformed publication numbers with 400', async () => {
+    const resp = await worker.fetch(
+      makeOriginRequest('/webapp/paragraphs?patent=INVALID!!', { ip: '10.21.0.2', testMode: true }),
+      env, createExecutionContext()
+    );
+    expect(resp.status).toBe(400);
+    expect(resp.headers.get('Access-Control-Allow-Origin')).toBe(ALLOWED_ORIGIN);
+  });
+});

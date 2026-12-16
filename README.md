@@ -8,14 +8,19 @@ Project overview and demo: [Patent Citation Tool for Google Patents](https://ton
 
 ## Features
 
-- **Column/line citations** for granted US patents — maps highlighted text to the correct column and line numbers from the patent PDF
-- **Paragraph citations** for published US applications — uses DOM paragraph markers, no PDF needed
+- **Column/line citations** for granted US patents — maps highlighted text to the correct column and line numbers from the patent PDF, with claim-number awareness
+- **Paragraph citations** for US published applications (`A1`/`A2`/`A9`) and EP / WO publications — uses DOM paragraph markers in the extension and `/webapp/paragraphs` in the webapp
+- **Bidirectional reverse lookup** (`Ctrl+Shift+L` / popup / webapp) — enter `5:12-14`, `Col. 5, ll. 12–14`, or `[0045]` to jump to and highlight the passage on Google Patents or inspect it in the webapp
+- **Customizable citation styles & quote copy** — Short, Long, Bluebook, First-Inventor (`Smith, col. 4, ll. 15–22`), PTAB / Exhibit, and custom templates, plus one-click `"Quote" (Citation)` copy
+- **Inline line-numbered verification** — expandable ±2 line gutter preview in both the extension and webapp to verify citations without downloading the PDF
+- **Citation Basket & claim-chart export** — save excerpts across multiple patent tabs and export as Markdown tables, TSV, or CSV
+- **Client-side local PDF drop** (webapp) — drag and drop a local patent PDF for 100% in-browser citation and reverse lookup with zero upload
 - **Four trigger modes** — floating button, automatic, right-click context menu, or silent Ctrl+C
 - **Silent clipboard mode** — Ctrl+C on highlighted text appends the citation to your clipboard with toast feedback
-- **Three-state toolbar icon** — gray (not a patent page), amber (patent detected, parsing), blue (ready to cite)
+- **Three-state toolbar icon** — gray (not a patent page), amber (patent detected, parsing), blue (ready to cite), tracked per tab
 - **Server-side cache** — operator-prepared position maps in Cloudflare KV speed up supported lookups; cache misses are parsed locally
 - **USPTO fallback** — if Google's PDF CDN is unavailable, falls back to USPTO eGrant API via Cloudflare Worker proxy
-- **Options page** — configurable trigger mode, display mode, and optional patent number prefix
+- **Options page** — configurable trigger mode, display mode, citation style templates with live preview, claim-number prefixing, and basket auto-save
 
 ## Install
 

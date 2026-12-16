@@ -23,32 +23,11 @@ export function configurePdfWorker(url) {
 }
 
 /**
- * Check whether the PDF has a meaningful text layer.
- *
- * Samples the first few pages and counts non-empty text items.
- * Returns false if fewer than 5 text items are found (scanned PDF).
- *
- * @param {import('pdfjs-dist').PDFDocumentProxy} pdf
- * @returns {Promise<boolean>}
- */
-async function hasTextLayer(pdf) {
-  const pagesToCheck = Math.min(pdf.numPages, 5);
-  let totalItems = 0;
-
-  for (let i = 1; i <= pagesToCheck; i++) {
-    const page = await pdf.getPage(i);
-    const textContent = await page.getTextContent();
-    const nonEmpty = textContent.items.filter(
-      (item) => item.str && item.str.trim().length > 0
-    );
-    totalItems += nonEmpty.length;
-  }
-
-  return totalItems >= 5;
-}
-
-/**
  * Extract positioned text items from a patent PDF.
+ *
+ * Extracts each page once (checking the first up to 5 pages for a meaningful
+ * text layer of at least 5 non-empty items) and always destroys the PDF.js
+ * document in a finally block to avoid leaking worker memory on errors.
  *
  * @param {ArrayBuffer} pdfData - The raw PDF binary data.
  * @returns {Promise<Array<{pageNum: number, items: Array, pageWidth: number, pageHeight: number}>>}
@@ -58,44 +37,53 @@ async function hasTextLayer(pdf) {
 export async function extractTextFromPdf(pdfData) {
   const pdf = await getDocument({ data: pdfData, useSystemFonts: true }).promise;
 
-  // Check for text layer before full extraction
-  const hasText = await hasTextLayer(pdf);
-  if (!hasText) {
-    pdf.destroy();
-    throw new Error('NO_TEXT_LAYER');
-  }
+  try {
+    const results = [];
+    const textCheckPages = Math.min(pdf.numPages, 5);
+    let sampleTextItems = 0;
 
-  const results = [];
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const page = await pdf.getPage(i);
+      const textContent = await page.getTextContent();
+      const viewport = page.getViewport({ scale: 1.0 });
 
-  for (let i = 1; i <= pdf.numPages; i++) {
-    const page = await pdf.getPage(i);
-    const textContent = await page.getTextContent();
-    const viewport = page.getViewport({ scale: 1.0 });
+      // Filter empty/whitespace-only items and map to positioned text items
+      const pageItems = textContent.items
+        .filter((item) => item.str && item.str.trim().length > 0)
+        .map((item) => ({
+          text: item.str,
+          x: item.transform[4],
+          y: item.transform[5],
+          width: item.width,
+          height: item.height,
+          fontName: item.fontName,
+          hasEOL: item.hasEOL,
+          pageNum: i,
+          pageWidth: viewport.width,
+          pageHeight: viewport.height,
+        }));
 
-    // Filter empty/whitespace-only items and map to positioned text items
-    const pageItems = textContent.items
-      .filter((item) => item.str && item.str.trim().length > 0)
-      .map((item) => ({
-        text: item.str,
-        x: item.transform[4],
-        y: item.transform[5],
-        width: item.width,
-        height: item.height,
-        fontName: item.fontName,
-        hasEOL: item.hasEOL,
+      if (i <= textCheckPages) {
+        sampleTextItems += pageItems.length;
+        if (i === textCheckPages && sampleTextItems < 5) {
+          throw new Error('NO_TEXT_LAYER');
+        }
+      }
+
+      results.push({
         pageNum: i,
+        items: pageItems,
         pageWidth: viewport.width,
         pageHeight: viewport.height,
-      }));
+      });
+    }
 
-    results.push({
-      pageNum: i,
-      items: pageItems,
-      pageWidth: viewport.width,
-      pageHeight: viewport.height,
-    });
+    if (pdf.numPages === 0 || sampleTextItems < 5) {
+      throw new Error('NO_TEXT_LAYER');
+    }
+
+    return results;
+  } finally {
+    await pdf.destroy();
   }
-
-  pdf.destroy();
-  return results;
 }

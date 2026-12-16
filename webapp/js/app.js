@@ -2,154 +2,208 @@ import { CACHE_VERSION, validateCachePayload } from '../../src/shared/cache-sche
 /**
  * app.js — Orchestration pipeline and UI state machine for the Patent Citation Webapp.
  *
- * Responsibilities:
- *   - Passage-row add / remove management
- *   - Submit handler: normalize → published-app guard → cache-first pipeline
- *   - Cache-first pipeline: GET /cache → on hit skip parse; on miss fetch+parse
- *   - matchAndCite × N passages (one positionMap, no re-parse — BATCH-01)
- *   - Result rendering: citation text, confidence chips, per-row copy, copy-all (≥2)
- *   - No-match and error states with retry (APP-07)
- *   - Named-stage loading line (APP-08)
- *   - Format/prefix toggles: read/write localStorage, re-render in-place (FMT-01, FMT-02)
- *
- * Security constraints (T-08-05, T-08-06, SEC-03):
- *   - ZERO auth headers in fetch calls — browser Origin header only (SEC-03)
- *   - ZERO direct USPTO/Google image fetches — all PDF via Worker /webapp/pdf (APP-03)
- *
- * Live DOM / clipboard / network behavior is deferred to Phase 9 UAT.
- * This module's autonomous verification: static grep guards + clean --webapp-only build.
+ * Features:
+ *   - Granted US patents (cache-first + Worker /webapp/pdf + client-side PDF.js)
+ *   - Published applications & EP/WO publications (Worker /webapp/paragraphs + paragraph matcher)
+ *   - 100% client-side local PDF drag-and-drop (zero network upload)
+ *   - Bidirectional mode: Forward ("Passage → Citation") & Reverse ("Citation → Text")
+ *   - Unified citation formats (short, long, bluebook, inventor, ptab, custom + Quote copy)
+ *   - Inline line-numbered Verify preview + Claim N badges
+ *   - Claim-chart export (Copy All, Markdown table, TSV)
  */
 
 import {
   normalizePatentInput,
-  isPublishedApplication,
+  isParagraphPublication,
   formatCitationLong,
   applyPrefix,
 } from './normalizer.js';
 
 import { configurePdfWorker, extractTextFromPdf } from '../../src/shared/pdf-parser.js';
 import { buildPositionMap } from '../../src/shared/position-map-builder.js';
-import { matchAndCite, formatCitation } from '../../src/shared/matching.js';
-
-// ---------------------------------------------------------------------------
-// Module init: configure PDF.js worker path (Pattern 2)
-// Must be called once at module load, before any user action.
-// ---------------------------------------------------------------------------
+import {
+  matchAndCite,
+  formatCitation,
+  annotateClaimNumbers,
+  getContextLines,
+} from '../../src/shared/matching.js';
+import {
+  formatStyledCitation,
+  formatQuoteWithCitation,
+} from '../../src/shared/citation-formatter.js';
+import { parseCitationQuery, resolveReverseCitation } from '../../src/shared/reverse-lookup.js';
+import { matchParagraphText, formatParagraphCitation } from '../../src/shared/paragraph-matcher.js';
+import { exportBasketMarkdown, exportBasketTsv } from '../../src/shared/citation-basket.js';
+import { extractInventorSurname } from '../../src/content/patent-info.js';
+import { PATENT_TYPE } from '../../src/shared/constants.js';
 
 configurePdfWorker('/lib/pdf.worker.mjs');
 
-// ---------------------------------------------------------------------------
-// Constants (Pitfall 6: must match extension CACHE_VERSION)
-// ---------------------------------------------------------------------------
-
 const WORKER_URL = 'https://pct.tonyrowles.com';
-
+const MAX_MEM_CACHE = 5;
 
 // ---------------------------------------------------------------------------
 // Module-level state
 // ---------------------------------------------------------------------------
 
-/** Stores the last successful run inputs so retry can replay them (APP-07). */
-let lastRun = { normalizedId: null, passages: [] };
+/** Bounded LRU cache: patentId -> { type: 'grant', positionMap, claimByIdx } | { type: 'app', paragraphs, inventor } */
+const docCache = new Map();
 
-/**
- * The last matchAndCite results. Each element is:
- *   { startEntry, endEntry, confidence, passage } | null (no-match)
- * Stored so format/prefix toggles can re-render without re-fetching (Pitfall 5).
- */
+function getCachedDoc(id) {
+  if (!docCache.has(id)) return null;
+  const entry = docCache.get(id);
+  docCache.delete(id);
+  docCache.set(id, entry);
+  return entry;
+}
+
+function setCachedDoc(id, entry) {
+  if (docCache.has(id)) {
+    docCache.delete(id);
+  } else if (docCache.size >= MAX_MEM_CACHE) {
+    docCache.delete(docCache.keys().next().value);
+  }
+  docCache.set(id, entry);
+}
+
+/** Local drag-and-drop PDF state (parsed entirely in-browser). */
+let localPdfState = null; // { fileName, labelId, positionMap, claimByIdx } | null
+
+/** Active mode: 'forward' | 'reverse' */
+let activeMode = 'forward';
+
+let runSequence = 0;
+const copyResetTimers = new WeakMap();
+
+let lastRun = { normalizedId: null, passages: [], reverseQuery: '' };
 let lastResults = [];
 let lastNormalizedId = '';
+let lastInventor = null;
+let lastPatentType = PATENT_TYPE.GRANT;
 
 // ---------------------------------------------------------------------------
-// DOM element references (resolved once on DOMContentLoaded)
+// DOM references
 // ---------------------------------------------------------------------------
 
+let modeForwardBtn;
+let modeReverseBtn;
 let patentInput;
 let patentFieldError;
+let pdfDropzone;
+let pdfFileInput;
+let pdfDropzoneActive;
+let pdfFileLabel;
+let pdfClearBtn;
+let passagesSection;
+let reverseSection;
+let reverseQueryInput;
 let passageRows;
 let addPassageBtn;
 let citeBtn;
 let resultsArea;
+let exportToolbar;
 let copyAllBtn;
 let copyAllAnnounce;
+let exportMdBtn;
+let exportTsvBtn;
 let citationFormatSelect;
+let customTemplateInput;
+let exhibitNumberInput;
 let includePrefixCheckbox;
+let includeClaimCheckbox;
 
 // ---------------------------------------------------------------------------
-// Preference helpers (FMT-01, FMT-02)
+// Preferences (safe when localStorage is unavailable)
 // ---------------------------------------------------------------------------
 
-/**
- * Read current format/prefix prefs from localStorage.
- * Defaults: format='short', prefix=false.
- */
 function loadPrefs() {
-  return {
-    format: localStorage.getItem('citation-format') || 'short',
-    prefix: localStorage.getItem('include-patent-number') === 'true',
-  };
+  try {
+    return {
+      format: localStorage.getItem('citation-format') || 'short',
+      prefix: localStorage.getItem('include-patent-number') === 'true',
+      customTemplate: localStorage.getItem('custom-template') || '',
+      exhibitNumber: localStorage.getItem('exhibit-number') || '',
+      includeClaim: localStorage.getItem('include-claim-number') === 'true',
+    };
+  } catch {
+    return { format: 'short', prefix: false, customTemplate: '', exhibitNumber: '', includeClaim: false };
+  }
 }
 
-/** Persist prefs to localStorage. */
 function savePrefs(prefs) {
-  localStorage.setItem('citation-format', prefs.format);
-  localStorage.setItem('include-patent-number', String(prefs.prefix));
+  try {
+    localStorage.setItem('citation-format', prefs.format);
+    localStorage.setItem('include-patent-number', String(prefs.prefix));
+    localStorage.setItem('custom-template', prefs.customTemplate || '');
+    localStorage.setItem('exhibit-number', prefs.exhibitNumber || '');
+    localStorage.setItem('include-claim-number', String(Boolean(prefs.includeClaim)));
+  } catch {
+    // Private browsing or blocked storage
+  }
 }
 
-/** Sync DOM controls to match stored prefs. */
 function applyPrefsToControls(prefs) {
   if (citationFormatSelect) citationFormatSelect.value = prefs.format;
   if (includePrefixCheckbox) includePrefixCheckbox.checked = prefs.prefix;
+  if (customTemplateInput) {
+    customTemplateInput.value = prefs.customTemplate;
+    customTemplateInput.style.display = prefs.format === 'custom' ? 'block' : 'none';
+  }
+  if (exhibitNumberInput) {
+    exhibitNumberInput.value = prefs.exhibitNumber;
+    exhibitNumberInput.style.display = (prefs.format === 'ptab' || prefs.format === 'custom') ? 'block' : 'none';
+  }
+  if (includeClaimCheckbox) includeClaimCheckbox.checked = prefs.includeClaim;
 }
 
 // ---------------------------------------------------------------------------
-// Citation formatting (reads current prefs)
+// Citation formatting
 // ---------------------------------------------------------------------------
 
-/**
- * Format a single matchAndCite result into a displayable citation string.
- * Reads the current format + prefix prefs.
- *
- * @param {{ startEntry: object, endEntry: object }} result
- * @param {string} normalizedId - e.g. "US10123456B2"
- * @returns {string}
- */
 function formatCitationFor(result, normalizedId) {
   const prefs = loadPrefs();
-  const raw =
-    prefs.format === 'long'
-      ? formatCitationLong(result.startEntry, result.endEntry)
-      : formatCitation(result.startEntry, result.endEntry);
-  return applyPrefix(raw, normalizedId, prefs.prefix);
+  // Preserve exact legacy short/long webapp prefix convention ("US10123456B2 4:15-22")
+  if (prefs.format === 'short' || prefs.format === 'long') {
+    const claimPrefix = prefs.includeClaim && result.claimNumber ? `Claim ${result.claimNumber}, ` : '';
+    const raw = result.kind === 'paragraph'
+      ? result.citation
+      : prefs.format === 'long'
+        ? formatCitationLong(result.startEntry, result.endEntry)
+        : formatCitation(result.startEntry, result.endEntry);
+    return applyPrefix(`${claimPrefix}${raw}`, normalizedId, prefs.prefix && Boolean(normalizedId));
+  }
+
+  return formatStyledCitation({
+    rawCitation: result.citation || '',
+    startEntry: result.startEntry || null,
+    endEntry: result.endEntry || null,
+    patentId: normalizedId,
+    patentType: result.kind === 'paragraph' ? PATENT_TYPE.APPLICATION : PATENT_TYPE.GRANT,
+    inventor: lastInventor,
+    claimNumber: result.claimNumber ?? null,
+    quote: result.passage || '',
+    options: {
+      citationFormat: prefs.format,
+      includePatentNumber: prefs.prefix,
+      customTemplate: prefs.customTemplate,
+      exhibitNumber: prefs.exhibitNumber,
+      includeClaimNumber: prefs.includeClaim,
+    },
+  });
 }
 
 // ---------------------------------------------------------------------------
-// Stage / loading state machine
+// Stage / loading state & HTML utils
 // ---------------------------------------------------------------------------
 
-/**
- * Transition the results area into a named loading stage.
- * Disables the submit button while loading (APP-08).
- *
- * @param {string} _stateId - e.g. 'loading-cache', 'loading-fetch', etc. (unused by DOM; kept for readability)
- * @param {string} text     - Exact stage string from the locked copywriting contract.
- */
 function setStage(_stateId, text) {
   citeBtn.disabled = true;
   resultsArea.innerHTML = `<div role="status" aria-live="polite" class="status status-fetching">${escapeHtml(text)}</div>`;
 }
 
-/**
- * Re-enable the submit button and clear the loading state.
- * Called after renderResults / renderError to signal completion.
- */
 function clearStage() {
   citeBtn.disabled = false;
 }
-
-// ---------------------------------------------------------------------------
-// HTML escaping utility
-// ---------------------------------------------------------------------------
 
 function escapeHtml(str) {
   return String(str)
@@ -159,31 +213,41 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-// ---------------------------------------------------------------------------
-// Inline SVG clipboard icon for copy buttons
-// ---------------------------------------------------------------------------
-
 const SVG_CLIPBOARD =
   '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">' +
   '<rect x="5" y="3" width="8" height="10" rx="1.5" stroke="currentColor" stroke-width="1.5"/>' +
   '<path d="M5 5H4a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>' +
   '</svg>';
 
-// ---------------------------------------------------------------------------
-// Clipboard helper
-// ---------------------------------------------------------------------------
-
-/**
- * Copy text to clipboard. Returns a promise that resolves/rejects based on success.
- */
 async function copyToClipboard(text) {
-  await navigator.clipboard.writeText(text);
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall through to execCommand fallback
+    }
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+  document.body.appendChild(textarea);
+  textarea.select();
+  const ok = document.execCommand('copy');
+  document.body.removeChild(textarea);
+  if (!ok) throw new Error('Clipboard copy failed');
 }
 
-// ---------------------------------------------------------------------------
-// Confidence chip helpers (BATCH-02)
-// Thresholds: ≥0.95 → green "High confidence"; ≥0.80 → yellow "Medium confidence"; else red "Low confidence"
-// ---------------------------------------------------------------------------
+function flashButton(btn, label, restoreHtml) {
+  const prev = copyResetTimers.get(btn);
+  if (prev !== undefined) clearTimeout(prev);
+  btn.textContent = label;
+  const timer = setTimeout(() => {
+    btn.innerHTML = restoreHtml;
+    copyResetTimers.delete(btn);
+  }, 2000);
+  copyResetTimers.set(btn, timer);
+}
 
 function chipClassFor(confidence) {
   if (confidence >= 0.95) return 'chip-green';
@@ -198,104 +262,144 @@ function chipLabelFor(confidence) {
 }
 
 // ---------------------------------------------------------------------------
-// Result rendering (Task 2)
+// Verify preview builder (shared by forward results and reverse lookup)
 // ---------------------------------------------------------------------------
 
-/**
- * Render an array of matchAndCite results into #results-area.
- *
- * @param {Array<object|null>} results   - Output of passages.map(p => matchAndCite(...))
- * @param {string} normalizedId         - Normalized patent ID for prefix formatting
- */
-function renderResults(results, normalizedId) {
+function buildVerifyHtml(contextLines, contextParagraphs, isOpen) {
+  if (Array.isArray(contextLines) && contextLines.length > 0) {
+    let lastCol = null;
+    const parts = [];
+    for (const line of contextLines) {
+      if (line.column !== lastCol) {
+        parts.push(`<div class="verify-col-header">Col. ${escapeHtml(line.column)}</div>`);
+        lastCol = line.column;
+      }
+      parts.push(
+        `<div class="verify-line${line.isMatch ? ' matched' : ''}">` +
+        `<span class="verify-ln">${escapeHtml(line.lineNumber)}</span>` +
+        `<span class="verify-text">${escapeHtml(line.text)}</span>` +
+        `</div>`
+      );
+    }
+    return `<div class="verify-panel${isOpen ? ' open' : ''}">${parts.join('')}</div>`;
+  }
+  if (Array.isArray(contextParagraphs) && contextParagraphs.length > 0) {
+    const parts = contextParagraphs.map(p =>
+      `<div class="verify-line${p.isMatch ? ' matched' : ''}">` +
+      `<span class="verify-ln">[${escapeHtml(p.paraNum)}]</span>` +
+      `<span class="verify-text">${escapeHtml(p.text.slice(0, 320))}${p.text.length > 320 ? '…' : ''}</span>` +
+      `</div>`
+    );
+    return `<div class="verify-panel${isOpen ? ' open' : ''}">${parts.join('')}</div>`;
+  }
+  return '';
+}
+
+// ---------------------------------------------------------------------------
+// Forward results rendering
+// ---------------------------------------------------------------------------
+
+function renderResults(results, normalizedId, inventor = null, patentType = PATENT_TYPE.GRANT) {
   clearStage();
-
-  // Persist for re-render on toggle change (Pitfall 5)
-  lastResults = results.map((r, i) =>
-    r
-      ? { startEntry: r.startEntry, endEntry: r.endEntry, confidence: r.confidence, passage: r.passage || '' }
-      : null
-  );
+  lastResults = results;
   lastNormalizedId = normalizedId;
-
+  lastInventor = inventor;
+  lastPatentType = patentType;
   _renderResultsFromStore();
 }
 
-/**
- * (Re-)render the results area from the in-memory lastResults store.
- * Called both by renderResults() and by toggle change handlers (FMT-01, FMT-02).
- */
 function _renderResultsFromStore() {
   if (lastResults.length === 0) {
     resultsArea.innerHTML = '';
+    if (exportToolbar) exportToolbar.style.display = 'none';
     copyAllBtn.style.display = 'none';
     return;
   }
 
   const isBatch = lastResults.length >= 2;
-  const fragment = [];
-
-  lastResults.forEach((r, i) => {
-    if (r === null) {
-      // No-match state for this passage (UI-SPEC component 8)
-      fragment.push(buildNoMatchRow(isBatch ? i + 1 : null));
-    } else {
-      fragment.push(buildResultRow(r, lastNormalizedId, isBatch ? i + 1 : null));
-    }
-  });
+  const fragment = lastResults.map((r, i) =>
+    r === null
+      ? buildNoMatchRow(isBatch ? i + 1 : null)
+      : buildResultRow(r, lastNormalizedId, isBatch ? i + 1 : null, i)
+  );
 
   resultsArea.innerHTML = fragment.join('');
 
-  // Wire up copy buttons after insertion
   lastResults.forEach((r, i) => {
     if (r === null) return;
-    const btn = resultsArea.querySelector(`[data-copy-index="${i}"]`);
-    if (!btn) return;
-    btn.addEventListener('click', async () => {
-      const citation = formatCitationFor(r, lastNormalizedId);
-      try {
-        await copyToClipboard(citation);
-        const orig = btn.textContent;
-        btn.textContent = 'Copied!';
-        // Aria announcement
-        const announce = btn.parentElement.querySelector('.sr-only[aria-live]');
-        if (announce) announce.textContent = 'Copied to clipboard';
-        setTimeout(() => {
-          btn.innerHTML = SVG_CLIPBOARD + ' Copy';
-          if (announce) announce.textContent = '';
-        }, 2000);
-      } catch (_) {
-        // Clipboard may fail in non-secure contexts; silently ignore
-      }
-    });
+    const copyBtn = resultsArea.querySelector(`[data-copy-index="${i}"]`);
+    if (copyBtn) {
+      copyBtn.addEventListener('click', async () => {
+        const citation = formatCitationFor(r, lastNormalizedId);
+        try {
+          await copyToClipboard(citation);
+          const announce = copyBtn.parentElement.querySelector('.sr-only[aria-live]');
+          if (announce) announce.textContent = 'Copied to clipboard';
+          flashButton(copyBtn, 'Copied!', SVG_CLIPBOARD + ' Copy');
+        } catch {
+          // Ignore clipboard error
+        }
+      });
+    }
+
+    const quoteBtn = resultsArea.querySelector(`[data-quote-index="${i}"]`);
+    if (quoteBtn) {
+      quoteBtn.addEventListener('click', async () => {
+        const citation = formatCitationFor(r, lastNormalizedId);
+        const formatted = formatQuoteWithCitation(r.passage || '', citation);
+        try {
+          await copyToClipboard(formatted);
+          flashButton(quoteBtn, 'Copied!', 'Copy w/ Quote');
+        } catch {
+          // Ignore clipboard error
+        }
+      });
+    }
+
+    const verifyBtn = resultsArea.querySelector(`[data-verify-index="${i}"]`);
+    if (verifyBtn) {
+      verifyBtn.addEventListener('click', () => {
+        const rowEl = verifyBtn.closest('.result-row');
+        const panel = rowEl?.querySelector('.verify-panel');
+        if (!panel) return;
+        const nowOpen = panel.classList.toggle('open');
+        verifyBtn.setAttribute('aria-expanded', String(nowOpen));
+      });
+    }
   });
 
-  // Show/hide copy-all (BATCH-03): ≥2 results, at least one non-null
   const nonNullResults = lastResults.filter(r => r !== null);
-  if (isBatch && nonNullResults.length >= 1) {
-    copyAllBtn.style.display = 'inline-flex';
+  if (nonNullResults.length >= 1) {
+    if (exportToolbar) exportToolbar.style.display = 'flex';
+    copyAllBtn.style.display = isBatch ? 'inline-flex' : 'none';
   } else {
+    if (exportToolbar) exportToolbar.style.display = 'none';
     copyAllBtn.style.display = 'none';
   }
 }
 
-/**
- * Build HTML for a single result row (UI-SPEC component 6).
- */
-function buildResultRow(r, normalizedId, passageIndex) {
+function buildResultRow(r, normalizedId, passageIndex, idx) {
   const citation = formatCitationFor(r, normalizedId);
   const chipClass = chipClassFor(r.confidence);
   const chipLabel = chipLabelFor(r.confidence);
 
-  const passageLabelHtml =
-    passageIndex !== null
-      ? `<span class="passage-label">Passage ${passageIndex}:</span>`
-      : '';
-
-  const ariaLabel =
-    passageIndex !== null
-      ? `Copy citation for passage ${passageIndex}`
-      : 'Copy citation';
+  const passageLabelHtml = passageIndex !== null
+    ? `<span class="passage-label">Passage ${passageIndex}:</span>`
+    : '';
+  const claimHtml = r.claimNumber
+    ? `<span class="claim-badge">Claim ${escapeHtml(r.claimNumber)}</span>`
+    : '';
+  const hasVerify = (r.contextLines?.length > 0) || (r.contextParagraphs?.length > 0);
+  const autoOpen = r.confidence < 0.95;
+  const verifyBtnHtml = hasVerify
+    ? `<button type="button" class="copy-btn" data-verify-index="${idx}" aria-expanded="${autoOpen}">Verify lines</button>`
+    : '';
+  const verifyPanelHtml = hasVerify
+    ? buildVerifyHtml(r.contextLines, r.contextParagraphs, autoOpen)
+    : '';
+  const ariaLabel = passageIndex !== null
+    ? `Copy citation for passage ${passageIndex}`
+    : 'Copy citation';
 
   return `
 <div class="result-row">
@@ -303,23 +407,22 @@ function buildResultRow(r, normalizedId, passageIndex) {
   <output class="citation-text">${escapeHtml(citation)}</output>
   <div class="result-row-footer">
     <span class="confidence-chip ${chipClass}">${escapeHtml(chipLabel)}</span>
-    <button type="button" class="copy-btn" data-copy-index="${passageIndex !== null ? passageIndex - 1 : 0}" aria-label="${escapeHtml(ariaLabel)}">
+    ${claimHtml}
+    <button type="button" class="copy-btn" data-copy-index="${idx}" aria-label="${escapeHtml(ariaLabel)}">
       ${SVG_CLIPBOARD} Copy
     </button>
+    <button type="button" class="copy-btn" data-quote-index="${idx}">Copy w/ Quote</button>
+    ${verifyBtnHtml}
     <span class="sr-only" aria-live="polite"></span>
   </div>
+  ${verifyPanelHtml}
 </div>`.trim();
 }
 
-/**
- * Build HTML for a no-match row (UI-SPEC component 8).
- */
 function buildNoMatchRow(passageIndex) {
-  const passageLabelHtml =
-    passageIndex !== null
-      ? `<span class="passage-label">Passage ${passageIndex}:</span>`
-      : '';
-
+  const passageLabelHtml = passageIndex !== null
+    ? `<span class="passage-label">Passage ${passageIndex}:</span>`
+    : '';
   return `
 <div class="result-row">
   ${passageLabelHtml}
@@ -330,182 +433,364 @@ function buildNoMatchRow(passageIndex) {
 </div>`.trim();
 }
 
-// ---------------------------------------------------------------------------
-// Error rendering (Task 2, UI-SPEC component 9)
-// ---------------------------------------------------------------------------
+function renderReverseResult({ query, targetText, contextLines, contextParagraphs }) {
+  clearStage();
+  lastResults = [];
+  if (exportToolbar) exportToolbar.style.display = 'none';
+  copyAllBtn.style.display = 'none';
 
-/**
- * Render an error state into #results-area.
- *
- * @param {'network'|'parse'} kind
- */
-function renderError(kind) {
+  const verifyHtml = buildVerifyHtml(contextLines, contextParagraphs, true);
+  resultsArea.innerHTML = `
+<div class="result-row">
+  <span class="passage-label">Passage at ${escapeHtml(query)}:</span>
+  <div style="font-size:13px;color:#0f172a;margin:4px 0 8px;line-height:1.5;">${escapeHtml(targetText)}</div>
+  <div class="result-row-footer">
+    <button type="button" class="copy-btn" id="rev-copy-text-btn">${SVG_CLIPBOARD} Copy passage</button>
+    <button type="button" class="copy-btn" id="rev-copy-quote-btn">Copy w/ Citation</button>
+  </div>
+  ${verifyHtml}
+</div>`.trim();
+
+  const copyTextBtn = resultsArea.querySelector('#rev-copy-text-btn');
+  if (copyTextBtn) {
+    copyTextBtn.addEventListener('click', async () => {
+      await copyToClipboard(targetText).catch(() => {});
+      flashButton(copyTextBtn, 'Copied!', SVG_CLIPBOARD + ' Copy passage');
+    });
+  }
+  const copyQuoteBtn = resultsArea.querySelector('#rev-copy-quote-btn');
+  if (copyQuoteBtn) {
+    copyQuoteBtn.addEventListener('click', async () => {
+      await copyToClipboard(formatQuoteWithCitation(targetText, query)).catch(() => {});
+      flashButton(copyQuoteBtn, 'Copied!', 'Copy w/ Citation');
+    });
+  }
+}
+
+function renderError(kind, customDetail = null) {
   clearStage();
   lastResults = [];
 
   const heading =
-    kind === 'network' ? 'Could not retrieve patent' : 'Could not parse patent PDF';
-  const detail =
+    kind === 'network' ? 'Could not retrieve patent'
+      : kind === 'reverse-invalid' ? 'Unrecognized citation format'
+      : kind === 'reverse-missing' ? 'Citation not found in document'
+      : 'Could not parse patent PDF';
+  const detail = customDetail || (
     kind === 'network'
       ? 'Check your connection and try again.'
-      : 'The PDF for this patent could not be read. Try again, or check that the patent number is correct.';
+      : kind === 'reverse-invalid'
+        ? 'Try formats like "5:12-14", "Col. 5, ll. 12–14", "3:60-4:5", or "[0045]".'
+        : kind === 'reverse-missing'
+          ? 'That column/line or paragraph number does not appear in this patent.'
+          : 'The PDF for this patent could not be read. Try again, or check that the patent number is correct.'
+  );
+
+  const retryHtml = (kind === 'network' || kind === 'parse')
+    ? '<button type="button" class="retry-btn">Try again</button>'
+    : '';
 
   resultsArea.innerHTML = `
 <div role="alert" class="status status-error">
   <div>${escapeHtml(heading)}</div>
   <div class="error-detail">${escapeHtml(detail)}</div>
-  <button type="button" class="retry-btn">Try again</button>
+  ${retryHtml}
 </div>`.trim();
 
-  // Wire retry button (APP-07): re-run with stored lastRun inputs
   const retryBtn = resultsArea.querySelector('.retry-btn');
   if (retryBtn) {
     retryBtn.focus();
-    retryBtn.addEventListener('click', () => {
-      if (lastRun.normalizedId) {
-        runCitation(lastRun.normalizedId, lastRun.passages);
-      }
-    });
+    retryBtn.addEventListener('click', () => handleSubmit());
   }
 
+  if (exportToolbar) exportToolbar.style.display = 'none';
   copyAllBtn.style.display = 'none';
 }
 
 // ---------------------------------------------------------------------------
-// Worker API helpers (no auth header in fetch calls — Origin sent automatically, SEC-03)
+// Worker API helpers (no auth headers — Origin header only, SEC-03)
 // ---------------------------------------------------------------------------
 
-/**
- * Check the Worker KV cache for a pre-parsed position map.
- * Returns the cached data object on hit, or null on miss / error.
- *
- * @param {string} patentId - Normalized patent ID (e.g. "US10123456B2")
- * @returns {Promise<{entries: Array, meta: object}|null>}
- */
 async function checkCache(patentId) {
   try {
     const res = await fetch(
       `${WORKER_URL}/cache?patent=${encodeURIComponent(patentId)}&v=${CACHE_VERSION}`,
       { signal: AbortSignal.timeout(3000) }
-      // Browser Origin header only; no operator credential in the webapp.
     );
     if (!res.ok) return null;
     const cached = await res.json();
     return validateCachePayload(cached) ? cached : null;
   } catch {
-    return null; // Cache outages and corrupt records fall through to local parsing.
+    return null;
   }
 }
 
-/**
- * Fetch a patent PDF via the Worker proxy.
- * Returns an ArrayBuffer of the raw PDF bytes.
- *
- * @param {string} patentId - Normalized patent ID
- * @returns {Promise<ArrayBuffer>}
- * @throws {Error} on network failure or non-2xx response
- */
 async function fetchPdf(patentId) {
-  const res = await fetch(
-    `${WORKER_URL}/webapp/pdf?patent=${encodeURIComponent(patentId)}`
-    // NO auth header — Origin header sent automatically (SEC-03, APP-03)
-  );
+  const res = await fetch(`${WORKER_URL}/webapp/pdf?patent=${encodeURIComponent(patentId)}`);
   if (!res.ok) throw new Error(`fetch-failed:${res.status}`);
   return await res.arrayBuffer();
 }
 
+async function fetchAppParagraphs(patentId) {
+  const res = await fetch(`${WORKER_URL}/webapp/paragraphs?patent=${encodeURIComponent(patentId)}`);
+  if (!res.ok) throw new Error(`paragraphs-failed:${res.status}`);
+  return await res.json();
+}
 
 // ---------------------------------------------------------------------------
-// Core orchestration pipeline (APP-03..08, BATCH-01)
+// Document loader (local PDF, published-app paragraphs, or grant PDF)
 // ---------------------------------------------------------------------------
 
-/**
- * Run the full cache-first citation pipeline for one patent ID and N passages.
- *
- * Stage order:
- *   1. GET /cache  (loading-cache)
- *   2. On miss: GET /webapp/pdf (loading-fetch) → extractTextFromPdf (loading-parse)
- *      → buildPositionMap
- *   3. matchAndCite × N passages on same positionMap (loading-match)  [BATCH-01]
- *   4. renderResults (success) or renderError (network / parse failure)
- *
- * @param {string}   normalizedId - e.g. "US10123456B2"
- * @param {string[]} passages     - Array of raw passage strings from the UI
- */
-async function runCitation(normalizedId, passages) {
-  // Persist for retry affordance (APP-07)
-  lastRun = { normalizedId, passages };
+async function loadDocument(normalizedId, seq) {
+  // 1. Local PDF (100% client-side)
+  if (localPdfState) {
+    return {
+      type: 'grant',
+      positionMap: localPdfState.positionMap,
+      claimByIdx: localPdfState.claimByIdx,
+      inventor: null,
+    };
+  }
+
+  // 2. In-memory LRU cache
+  const cachedDoc = getCachedDoc(normalizedId);
+  if (cachedDoc) return cachedDoc;
+
+  // 3. Published application / EP / WO -> paragraph map via Worker
+  if (isParagraphPublication(normalizedId)) {
+    setStage('loading-fetch', 'Loading publication paragraphs…');
+    const data = await fetchAppParagraphs(normalizedId);
+    if (seq !== runSequence) return null;
+    const doc = {
+      type: 'app',
+      paragraphs: Array.isArray(data.paragraphs) ? data.paragraphs : [],
+      inventor: extractInventorSurname(data.inventorFull || ''),
+    };
+    if (doc.paragraphs.length > 0) setCachedDoc(normalizedId, doc);
+    return doc;
+  }
+
+  // 4. Granted US patent -> cache-first, then Worker /webapp/pdf + local PDF.js
+  setStage('loading-cache', 'Loading from cache…');
+  const cached = await checkCache(normalizedId);
+  if (seq !== runSequence) return null;
 
   let positionMap;
+  if (cached) {
+    positionMap = cached.entries;
+  } else {
+    setStage('loading-fetch', 'Fetching patent PDF…');
+    const pdfBytes = await fetchPdf(normalizedId);
+    if (seq !== runSequence) return null;
 
-  try {
-    // Stage 1: cache check (APP-04)
-    setStage('loading-cache', 'Loading from cache…');
-    const cached = await checkCache(normalizedId);
-
-    if (cached) {
-      // Cache hit: use entries directly as positionMap; skip fetch+parse (APP-04)
-      positionMap = cached.entries;
-    } else {
-      // Cache miss: fetch PDF (APP-05)
-      setStage('loading-fetch', 'Fetching patent PDF…');
-      let pdfBytes;
-      try {
-        pdfBytes = await fetchPdf(normalizedId);
-      } catch (_fetchErr) {
-        renderError('network');
-        return;
-      }
-
-      // Parse PDF (APP-05)
-      setStage('loading-parse', 'Parsing PDF…');
-      let pageResults;
-      try {
-        pageResults = await extractTextFromPdf(pdfBytes);
-      } catch (_parseErr) {
-        renderError('parse');
-        return;
-      }
-
-      positionMap = buildPositionMap(pageResults);
-
-
+    setStage('loading-parse', 'Parsing PDF…');
+    let pageResults;
+    try {
+      pageResults = await extractTextFromPdf(pdfBytes);
+    } catch (parseErr) {
+      const err = new Error(parseErr.message);
+      err.kind = 'parse';
+      throw err;
     }
-  } catch (_outerErr) {
-    // Unexpected error in cache-check or surrounding logic — treat as network error
-    renderError('network');
+    if (seq !== runSequence) return null;
+    positionMap = buildPositionMap(pageResults);
+  }
+
+  const doc = {
+    type: 'grant',
+    positionMap,
+    claimByIdx: annotateClaimNumbers(positionMap),
+    inventor: null,
+  };
+  if (positionMap.length > 0) setCachedDoc(normalizedId, doc);
+  return doc;
+}
+
+// ---------------------------------------------------------------------------
+// Forward & Reverse pipelines
+// ---------------------------------------------------------------------------
+
+async function runForwardCitation(normalizedId, passages) {
+  const seq = ++runSequence;
+  lastRun = { normalizedId, passages, reverseQuery: '' };
+
+  let doc;
+  try {
+    doc = await loadDocument(normalizedId, seq);
+  } catch (err) {
+    if (seq === runSequence) renderError(err.kind === 'parse' ? 'parse' : 'network');
+    return;
+  }
+  if (!doc || seq !== runSequence) return;
+
+  setStage('loading-match', 'Matching passage…');
+
+  if (doc.type === 'app') {
+    const results = passages.map((p) => {
+      const m = matchParagraphText(p, doc.paragraphs);
+      if (!m) return null;
+      return {
+        kind: 'paragraph',
+        citation: m.citation,
+        confidence: m.confidence,
+        passage: p,
+        contextParagraphs: m.contextParagraphs,
+        claimNumber: null,
+      };
+    });
+    renderResults(results, normalizedId, doc.inventor, PATENT_TYPE.APPLICATION);
     return;
   }
 
-  // Stage 4: match passages (BATCH-01 — single positionMap, N calls, no re-parse)
-  setStage('loading-match', 'Matching passage…');
-  const results = passages.map(p => matchAndCite(p, positionMap, '', ''));
+  const results = passages.map((p) => {
+    const m = matchAndCite(p, doc.positionMap, '', '');
+    if (!m) return null;
+    const startIdx = doc.positionMap.indexOf(m.startEntry);
+    const claimNumber = startIdx >= 0 ? (doc.claimByIdx.get(startIdx) ?? null) : null;
+    const contextLines = getContextLines(doc.positionMap, m.startEntry, m.endEntry, 2);
+    return {
+      kind: 'grant',
+      citation: m.citation,
+      startEntry: m.startEntry,
+      endEntry: m.endEntry,
+      confidence: m.confidence,
+      passage: p,
+      claimNumber,
+      contextLines,
+    };
+  });
+  renderResults(results, normalizedId, doc.inventor, PATENT_TYPE.GRANT);
+}
 
-  renderResults(results, normalizedId);
+async function runReverseLookup(normalizedId, query) {
+  const parsed = parseCitationQuery(query);
+  if (!parsed) {
+    renderError('reverse-invalid');
+    return;
+  }
+
+  const seq = ++runSequence;
+  lastRun = { normalizedId, passages: [], reverseQuery: query };
+
+  let doc;
+  try {
+    doc = await loadDocument(normalizedId, seq);
+  } catch (err) {
+    if (seq === runSequence) renderError(err.kind === 'parse' ? 'parse' : 'network');
+    return;
+  }
+  if (!doc || seq !== runSequence) return;
+
+  if (doc.type === 'app' || parsed.type === 'paragraph') {
+    if (doc.type !== 'app' || parsed.type !== 'paragraph') {
+      renderError('reverse-missing', 'Use [XXXX] for published applications and col:line for granted patents.');
+      return;
+    }
+    const startIdx = doc.paragraphs.findIndex(p => p.paraNum === parsed.startPara);
+    if (startIdx === -1) {
+      renderError('reverse-missing');
+      return;
+    }
+    let endIdx = doc.paragraphs.findIndex(p => p.paraNum === parsed.endPara);
+    if (endIdx < startIdx) endIdx = startIdx;
+    const targetText = doc.paragraphs.slice(startIdx, endIdx + 1).map(p => p.text).join(' ');
+    const from = Math.max(0, startIdx - 1);
+    const to = Math.min(doc.paragraphs.length - 1, endIdx + 1);
+    const contextParagraphs = [];
+    for (let i = from; i <= to; i++) {
+      contextParagraphs.push({
+        paraNum: doc.paragraphs[i].paraNum,
+        text: doc.paragraphs[i].text,
+        isMatch: i >= startIdx && i <= endIdx,
+      });
+    }
+    renderReverseResult({
+      query: formatParagraphCitation(parsed.startPara, parsed.endPara),
+      targetText,
+      contextParagraphs,
+    });
+    return;
+  }
+
+  const resolved = resolveReverseCitation(parsed, doc.positionMap, 2);
+  if (!resolved.found) {
+    renderError('reverse-missing');
+    return;
+  }
+
+  renderReverseResult({
+    query: formatCitation(resolved.startEntry, resolved.endEntry),
+    targetText: resolved.targetText,
+    contextLines: resolved.contextLines,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Local PDF drag-and-drop handler (100% client-side)
+// ---------------------------------------------------------------------------
+
+async function handleLocalPdfFile(file) {
+  if (!file) return;
+  patentFieldError.hidden = true;
+  setStage('loading-parse', `Parsing local PDF (${file.name})…`);
+  try {
+    const bytes = await file.arrayBuffer();
+    const pageResults = await extractTextFromPdf(bytes);
+    const positionMap = buildPositionMap(pageResults);
+    if (positionMap.length === 0) {
+      localPdfState = null;
+      renderError('parse', 'No two-column patent text layer detected in this PDF.');
+      return;
+    }
+    const baseName = file.name.replace(/\.pdf$/i, '');
+    const inferredId = /^(?:US|EP|WO)?\d{6,11}[A-Z]?\d?$/i.test(baseName.replace(/[\s,\-]/g, ''))
+      ? normalizePatentInput(baseName)
+      : baseName;
+
+    localPdfState = {
+      fileName: file.name,
+      labelId: inferredId,
+      positionMap,
+      claimByIdx: annotateClaimNumbers(positionMap),
+    };
+    if (patentInput && !patentInput.value.trim()) {
+      patentInput.value = inferredId;
+    }
+    if (pdfFileLabel) {
+      pdfFileLabel.textContent = `Local PDF ready: ${file.name} (${positionMap.length} lines mapped — never uploaded)`;
+    }
+    if (pdfDropzoneActive) pdfDropzoneActive.style.display = 'flex';
+    clearStage();
+    resultsArea.innerHTML = '';
+  } catch {
+    localPdfState = null;
+    renderError('parse', 'Could not read text layer from local PDF.');
+  }
+}
+
+function clearLocalPdf() {
+  localPdfState = null;
+  if (pdfFileInput) pdfFileInput.value = '';
+  if (pdfDropzoneActive) pdfDropzoneActive.style.display = 'none';
 }
 
 // ---------------------------------------------------------------------------
 // Passage row management
 // ---------------------------------------------------------------------------
 
-/** Return the current count of passage rows in the DOM. */
 function getPassageCount() {
   return passageRows.querySelectorAll('.passage-row').length;
 }
 
-/** Return all passage text values in order. */
 function collectPassages() {
   return Array.from(passageRows.querySelectorAll('textarea')).map(ta => ta.value.trim());
 }
 
-/**
- * Re-index all passage row labels and input ids after add/remove.
- * Ensures label[for] matches textarea[id] at each index.
- */
 function reindexPassageRows() {
   const rows = passageRows.querySelectorAll('.passage-row');
   rows.forEach((row, i) => {
     const n = i + 1;
+    row.id = `passage-row-${n}`;
     const label = row.querySelector('label');
     const textarea = row.querySelector('textarea');
     const removeBtn = row.querySelector('.remove-passage-btn');
@@ -524,7 +809,6 @@ function reindexPassageRows() {
   });
 }
 
-/** Append a new passage row and focus its textarea. */
 function addPassageRow() {
   const count = getPassageCount() + 1;
   const row = document.createElement('div');
@@ -562,10 +846,6 @@ function addPassageRow() {
   textarea.focus();
 }
 
-/**
- * Remove a passage row from the DOM.
- * Focuses the previous textarea or the add-passage button if only one row remains.
- */
 function removePassageRow(row) {
   const rows = Array.from(passageRows.querySelectorAll('.passage-row'));
   const idx = rows.indexOf(row);
@@ -573,99 +853,115 @@ function removePassageRow(row) {
   row.remove();
   reindexPassageRows();
 
-  // Focus management (UI-SPEC Accessibility)
   const remaining = passageRows.querySelectorAll('.passage-row');
   if (remaining.length === 0) {
     addPassageBtn.focus();
   } else {
-    const targetIdx = Math.max(0, idx - 1);
-    const target = remaining[targetIdx];
-    if (target) {
-      const ta = target.querySelector('textarea');
-      if (ta) ta.focus();
-    }
+    const target = remaining[Math.max(0, idx - 1)];
+    const ta = target?.querySelector('textarea');
+    if (ta) ta.focus();
   }
 }
 
 // ---------------------------------------------------------------------------
-// Submit handler
+// Submit & export handlers
 // ---------------------------------------------------------------------------
 
-/**
- * Handle the "Get citation" button click.
- * Order: normalize → isPublishedApplication guard → runCitation.
- */
 async function handleSubmit() {
-  // Hide previous field error
+  if (citeBtn.disabled) return;
   patentFieldError.hidden = true;
 
   const rawInput = patentInput.value.trim();
-  if (!rawInput) return;
-
-  // Step 1: Normalize and write back to input (APP-01 feedback)
-  const normalizedId = normalizePatentInput(rawInput);
-  patentInput.value = normalizedId;
-
-  // Step 2: Published-application guard (APP-02) — BEFORE any network call (T-08-07)
-  if (isPublishedApplication(normalizedId)) {
-    patentFieldError.hidden = false;
-    return; // RETURN before any fetch
+  if (!rawInput && !localPdfState) {
+    resultsArea.innerHTML =
+      '<div role="alert" class="status status-unavailable">Enter a patent/publication number or drop a local PDF first.</div>';
+    patentInput.focus();
+    return;
   }
 
-  // Step 3: Collect passages
+  const normalizedId = rawInput ? normalizePatentInput(rawInput) : localPdfState.labelId;
+  if (rawInput) patentInput.value = normalizedId;
+
+  if (activeMode === 'reverse') {
+    const query = (reverseQueryInput?.value || '').trim();
+    if (!query) {
+      resultsArea.innerHTML =
+        '<div role="alert" class="status status-unavailable">Enter a citation to look up (e.g. 5:12-14 or [0045]).</div>';
+      reverseQueryInput?.focus();
+      return;
+    }
+    await runReverseLookup(normalizedId, query);
+    return;
+  }
+
   const passages = collectPassages().filter(p => p.length > 0);
-  if (passages.length === 0) return;
+  if (passages.length === 0) {
+    resultsArea.innerHTML =
+      '<div role="alert" class="status status-unavailable">Paste at least one passage to cite.</div>';
+    passageRows.querySelector('textarea')?.focus();
+    return;
+  }
 
-  // Step 4: Run the cache-first citation pipeline
-  await runCitation(normalizedId, passages);
+  await runForwardCitation(normalizedId, passages);
 }
 
-// ---------------------------------------------------------------------------
-// Toggle change handlers (FMT-01, FMT-02)
-// ---------------------------------------------------------------------------
-
-function handleFormatChange() {
-  const prefs = loadPrefs();
-  prefs.format = citationFormatSelect.value;
-  savePrefs(prefs);
-  // Re-render in-place from stored results (Pitfall 5 — no re-fetch)
-  _renderResultsFromStore();
+function buildExportItems() {
+  return lastResults
+    .filter(r => r !== null)
+    .map(r => ({
+      patentId: lastNormalizedId,
+      inventor: lastInventor || '',
+      citation: formatCitationFor(r, lastNormalizedId),
+      quote: r.passage || '',
+      claimNumber: r.claimNumber ?? null,
+      url: /^(?:US|EP|WO)/.test(lastNormalizedId)
+        ? `https://patents.google.com/patent/${lastNormalizedId}`
+        : '',
+    }));
 }
-
-function handlePrefixChange() {
-  const prefs = loadPrefs();
-  prefs.prefix = includePrefixCheckbox.checked;
-  savePrefs(prefs);
-  // Re-render in-place from stored results (Pitfall 5 — no re-fetch)
-  _renderResultsFromStore();
-}
-
-// ---------------------------------------------------------------------------
-// Copy-all handler (BATCH-03)
-// ---------------------------------------------------------------------------
 
 async function handleCopyAll() {
-  const nonNull = lastResults.filter(r => r !== null);
-  const lines = nonNull.map(r => formatCitationFor(r, lastNormalizedId));
-  const text = lines.join('\n');
+  const items = buildExportItems();
+  const text = items.map(it => it.citation).join('\n');
   try {
     await copyToClipboard(text);
-    const origText = 'Copy all citations';
-    copyAllBtn.textContent = 'All copied!';
     if (copyAllAnnounce) {
-      copyAllAnnounce.textContent = `All ${nonNull.length} citations copied to clipboard`;
+      copyAllAnnounce.textContent = `All ${items.length} citations copied to clipboard`;
     }
-    setTimeout(() => {
-      copyAllBtn.textContent = origText;
-      // Re-append the aria-live span (it was removed by textContent assignment)
-      if (copyAllAnnounce && !copyAllBtn.contains(copyAllAnnounce)) {
-        copyAllBtn.appendChild(copyAllAnnounce);
-      }
-      if (copyAllAnnounce) copyAllAnnounce.textContent = '';
-    }, 2000);
-  } catch (_) {
-    // Clipboard failure: silently ignore
+    flashButton(copyAllBtn, 'All copied!', 'Copy all citations');
+  } catch {
+    // Ignore clipboard error
   }
+}
+
+function handlePrefsUpdate() {
+  const prefs = {
+    format: citationFormatSelect?.value || 'short',
+    prefix: Boolean(includePrefixCheckbox?.checked),
+    customTemplate: customTemplateInput?.value || '',
+    exhibitNumber: exhibitNumberInput?.value || '',
+    includeClaim: Boolean(includeClaimCheckbox?.checked),
+  };
+  savePrefs(prefs);
+  applyPrefsToControls(prefs);
+  _renderResultsFromStore();
+}
+
+function switchMode(mode) {
+  activeMode = mode;
+  const isForward = mode === 'forward';
+  if (modeForwardBtn) {
+    modeForwardBtn.classList.toggle('active', isForward);
+    modeForwardBtn.setAttribute('aria-selected', String(isForward));
+  }
+  if (modeReverseBtn) {
+    modeReverseBtn.classList.toggle('active', !isForward);
+    modeReverseBtn.setAttribute('aria-selected', String(!isForward));
+  }
+  if (passagesSection) passagesSection.hidden = !isForward;
+  if (reverseSection) reverseSection.hidden = isForward;
+  if (citeBtn) citeBtn.textContent = isForward ? 'Get citation' : 'Look up passage';
+  if (!isForward) reverseQueryInput?.focus();
 }
 
 // ---------------------------------------------------------------------------
@@ -673,47 +969,98 @@ async function handleCopyAll() {
 // ---------------------------------------------------------------------------
 
 document.addEventListener('DOMContentLoaded', () => {
-  // Resolve DOM references
+  modeForwardBtn = document.getElementById('mode-forward-btn');
+  modeReverseBtn = document.getElementById('mode-reverse-btn');
   patentInput = document.getElementById('patent-number');
   patentFieldError = document.getElementById('patent-field-error');
+  pdfDropzone = document.getElementById('pdf-dropzone');
+  pdfFileInput = document.getElementById('pdf-file-input');
+  pdfDropzoneActive = document.getElementById('pdf-dropzone-active');
+  pdfFileLabel = document.getElementById('pdf-file-label');
+  pdfClearBtn = document.getElementById('pdf-clear-btn');
+  passagesSection = document.getElementById('passages-section');
+  reverseSection = document.getElementById('reverse-section');
+  reverseQueryInput = document.getElementById('reverse-query');
   passageRows = document.getElementById('passage-rows');
   addPassageBtn = document.getElementById('add-passage-btn');
   citeBtn = document.getElementById('cite-btn');
   resultsArea = document.getElementById('results-area');
+  exportToolbar = document.getElementById('export-toolbar');
   copyAllBtn = document.getElementById('copy-all-btn');
   copyAllAnnounce = document.getElementById('copy-all-announce');
+  exportMdBtn = document.getElementById('export-md-btn');
+  exportTsvBtn = document.getElementById('export-tsv-btn');
   citationFormatSelect = document.getElementById('citation-format');
+  customTemplateInput = document.getElementById('custom-template');
+  exhibitNumberInput = document.getElementById('exhibit-number');
   includePrefixCheckbox = document.getElementById('include-patent-number');
+  includeClaimCheckbox = document.getElementById('include-claim-number');
 
-  // Load and apply persisted prefs (FMT-01, FMT-02)
-  const prefs = loadPrefs();
-  applyPrefsToControls(prefs);
-
-  // Focus patent input on load (UI-SPEC Accessibility)
+  applyPrefsToControls(loadPrefs());
   if (patentInput) patentInput.focus();
 
-  // Add-passage affordance
-  if (addPassageBtn) {
-    addPassageBtn.addEventListener('click', addPassageRow);
-  }
+  modeForwardBtn?.addEventListener('click', () => switchMode('forward'));
+  modeReverseBtn?.addEventListener('click', () => switchMode('reverse'));
 
-  // Submit
-  if (citeBtn) {
-    citeBtn.addEventListener('click', handleSubmit);
+  // Local PDF drag-and-drop & file picker
+  if (pdfDropzone && pdfFileInput) {
+    pdfDropzone.addEventListener('click', () => pdfFileInput.click());
+    pdfDropzone.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        pdfFileInput.click();
+      }
+    });
+    pdfDropzone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      pdfDropzone.classList.add('dragover');
+    });
+    pdfDropzone.addEventListener('dragleave', () => pdfDropzone.classList.remove('dragover'));
+    pdfDropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      pdfDropzone.classList.remove('dragover');
+      const file = e.dataTransfer?.files?.[0];
+      if (file) handleLocalPdfFile(file);
+    });
+    pdfFileInput.addEventListener('change', () => {
+      const file = pdfFileInput.files?.[0];
+      if (file) handleLocalPdfFile(file);
+    });
   }
+  pdfClearBtn?.addEventListener('click', clearLocalPdf);
 
-  // Format toggle (FMT-01)
-  if (citationFormatSelect) {
-    citationFormatSelect.addEventListener('change', handleFormatChange);
-  }
+  addPassageBtn?.addEventListener('click', addPassageRow);
+  citeBtn?.addEventListener('click', handleSubmit);
 
-  // Prefix toggle (FMT-02)
-  if (includePrefixCheckbox) {
-    includePrefixCheckbox.addEventListener('change', handlePrefixChange);
-  }
+  patentInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); handleSubmit(); }
+  });
+  reverseQueryInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); handleSubmit(); }
+  });
+  passageRows?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); handleSubmit(); }
+  });
 
-  // Copy-all (BATCH-03)
-  if (copyAllBtn) {
-    copyAllBtn.addEventListener('click', handleCopyAll);
-  }
+  citationFormatSelect?.addEventListener('change', handlePrefsUpdate);
+  customTemplateInput?.addEventListener('input', handlePrefsUpdate);
+  exhibitNumberInput?.addEventListener('input', handlePrefsUpdate);
+  includePrefixCheckbox?.addEventListener('change', handlePrefsUpdate);
+  includeClaimCheckbox?.addEventListener('change', handlePrefsUpdate);
+
+  copyAllBtn?.addEventListener('click', handleCopyAll);
+  exportMdBtn?.addEventListener('click', async () => {
+    const md = exportBasketMarkdown(buildExportItems());
+    if (md) {
+      await copyToClipboard(md).catch(() => {});
+      flashButton(exportMdBtn, 'Copied!', 'Copy Markdown chart');
+    }
+  });
+  exportTsvBtn?.addEventListener('click', async () => {
+    const tsv = exportBasketTsv(buildExportItems());
+    if (tsv) {
+      await copyToClipboard(tsv).catch(() => {});
+      flashButton(exportTsvBtn, 'Copied!', 'Copy TSV');
+    }
+  });
 });

@@ -206,7 +206,7 @@ jobs:
   # ---------------------------------------------------------------------------
   verifier-gate:
     needs: diff-guard
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     # Phase 53 PARTIAL-02 (D-09): expose per-case PASS/FAIL outputs so the
     # ready-flip job can compute the >=4/5 partial-verified threshold. The
@@ -422,7 +422,7 @@ jobs:
   # ---------------------------------------------------------------------------
   regression-suite:
     needs: diff-guard
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30   # matches e2e-nightly.yml
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
